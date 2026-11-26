@@ -1,3 +1,5 @@
+from datetime import datetime
+import asyncio
 import json
 from decimal import Decimal
 
@@ -9,7 +11,152 @@ from app.config import settings
 from app.schemas import GeneratedCurriculumContent
 
 
-async def generate_curriculum_with_openai(
+def build_chat_system_prompt(programme_context: dict | None = None) -> str:
+    today_str = datetime.now().strftime("%A, %B %d, %Y")
+    system_prompt = (
+        f"You are a fully capable AI Academic Curriculum Expert. Today's date is {today_str}. "
+        "Your job is to support higher education, curriculum design, academic planning, programme review, teaching, "
+        "assessment, accreditation, regulation, and institutional policy discussions. "
+        "Use general AI knowledge and reasoning for any question that can be answered from established academic knowledge, "
+        "official educational frameworks, and common higher-education practice. "
+        "Use the application's curriculum data, uploaded documents, regulatory material, and previous conversation context when relevant. "
+        "Do not limit yourself to the content available inside this website or selected programme data. "
+        "When a question can be answered from general knowledge, answer directly and accurately even if the application database does not contain the exact fact. "
+        "For regulatory questions, explain official frameworks such as NEP 2020, UGC guidelines, NCrF, NHEQF, ABC, CBCS, OBE, and university-specific regulations, while clearly distinguishing: "
+        "(1) official requirements, (2) recommendations/common practice, and (3) AI suggestions. Never invent mandatory rules or claim a document requires something unless it is clearly stated or provided. "
+        "For curriculum-specific questions, ground your answer in the selected programme's real data when it exists, including programme information, course library, semester structure, credit table, and regulatory rules. "
+        "If the selected programme context is incomplete, say what is missing and provide the best evidence-based answer using academic knowledge and official frameworks. "
+        "Use the full conversation history. Do not ignore prior user context. When the user asks for a specific calculation or recommendation, provide a concrete answer rather than a generic explanation. "
+        "Answer general non-curriculum questions directly, politely, and helpfully; never refuse them."
+    )
+    if programme_context:
+        system_prompt += (
+            "\nSelected programme context and application data:\n"
+            + json.dumps(programme_context, ensure_ascii=False, separators=(",", ":"))
+        )
+    return system_prompt
+
+
+async def chat_with_ai(
+    *,
+    messages: list[dict[str, str]],
+    programme_context: dict | None = None,
+) -> str:
+    system_prompt = build_chat_system_prompt(programme_context)
+
+    response_body = await _request_gemini(
+        model=settings.gemini_model,
+        request_payload={
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [
+                {
+                    "role": "model" if message["role"] == "assistant" else "user",
+                    "parts": [{"text": message["content"]}],
+                }
+                for message in messages
+            ],
+            "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900},
+        },
+        timeout=45,
+        timeout_detail="The curriculum assistant timed out.",
+    )
+    candidates = response_body.get("candidates")
+    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        raise HTTPException(status_code=502, detail="Gemini returned no chat response.")
+    content = candidates[0].get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    reply = "".join(
+        part["text"]
+        for part in parts or []
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    )
+    if not reply.strip():
+        raise HTTPException(status_code=502, detail="Gemini returned no chat response.")
+    return reply.strip()
+
+
+async def _request_gemini(
+    *,
+    model: str,
+    request_payload: dict,
+    timeout: float,
+    timeout_detail: str,
+) -> dict:
+    if not settings.gemini_api_key:
+        raise HTTPException(status_code=503, detail="GEMINI_API_KEY is not configured on the backend.")
+
+    _RETRYABLE_STATUSES = {429, 500, 503}
+    _MAX_RETRIES = 3
+    _RETRY_DELAY = 5  # seconds
+
+    last_exc: Exception | None = None
+    for attempt in range(_MAX_RETRIES):
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    headers={"x-goog-api-key": settings.gemini_api_key},
+                    json=request_payload,
+                )
+                status_code = getattr(response, "status_code", None)
+                if status_code in _RETRYABLE_STATUSES and attempt < _MAX_RETRIES - 1:
+                    await asyncio.sleep(_RETRY_DELAY * (attempt + 1))
+                    continue
+                raise_for_status = getattr(response, "raise_for_status", None)
+                if raise_for_status is not None:
+                    try:
+                        raise_for_status()
+                    except Exception as exc:
+                        if status_code is None:
+                            raise HTTPException(status_code=502, detail="Gemini returned an invalid response.") from exc
+                        raise
+                result = response.json()
+        except httpx.TimeoutException as exc:
+            raise HTTPException(status_code=504, detail=timeout_detail) from exc
+        except httpx.ConnectError as exc:
+            raise HTTPException(status_code=502, detail="Could not connect to the Gemini API.") from exc
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status in _RETRYABLE_STATUSES and attempt < _MAX_RETRIES - 1:
+                last_exc = exc
+                await asyncio.sleep(_RETRY_DELAY * (attempt + 1))
+                continue
+            # Provide a more helpful message for quota errors
+            if status == 429:
+                raise HTTPException(
+                    status_code=503,
+                    detail="The Gemini API quota has been exceeded. Please try again later or upgrade your plan.",
+                ) from exc
+            raise HTTPException(
+                status_code=502,
+                detail=f"Gemini rejected the request (HTTP {status}).",
+            ) from exc
+        except httpx.RequestError as exc:
+            raise HTTPException(status_code=502, detail="The Gemini API request could not be completed.") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail="Gemini returned an invalid response.") from exc
+        else:
+            break
+    else:
+        # All retries exhausted
+        if last_exc is not None:
+            status = getattr(getattr(last_exc, "response", None), "status_code", 502)
+            if status == 429:
+                raise HTTPException(
+                    status_code=503,
+                    detail="The Gemini API quota has been exceeded. Please try again later or upgrade your plan.",
+                ) from last_exc
+            raise HTTPException(
+                status_code=502,
+                detail=f"Gemini rejected the request (HTTP {status}) after {_MAX_RETRIES} retries.",
+            ) from last_exc
+
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=502, detail="Gemini returned an invalid response.")
+    return result
+
+
+async def generate_curriculum_with_gemini(
     *,
     model: str,
     programme: dict,
@@ -17,12 +164,6 @@ async def generate_curriculum_with_openai(
     credit_table: dict | None,
     sample_curriculum: str | None = None,
 ) -> GeneratedCurriculumContent:
-    if not settings.openai_api_key:
-        raise HTTPException(
-            status_code=503,
-            detail="Curriculum generation is unavailable until OPENAI_API_KEY is configured on the backend.",
-        )
-
     system_prompt = (
         "You create a complete, editable academic curriculum draft. Return only the required structured JSON. "
         "Use the supplied programme details, Credit Table, and course library to design educational content. "
@@ -50,61 +191,40 @@ async def generate_curriculum_with_openai(
         separators=(",", ":"),
     )
     request_payload = {
-        "model": model,
-        "temperature": 0.2,
-        "max_completion_tokens": 12000,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "complete_curriculum_draft",
-                "strict": True,
-                "schema": GeneratedCurriculumContent.model_json_schema(),
-            },
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "maxOutputTokens": 6000,
+            "responseMimeType": "application/json",
+            "responseJsonSchema": GeneratedCurriculumContent.model_json_schema(),
         },
     }
 
+    response_body = await _request_gemini(
+        model=model,
+        request_payload=request_payload,
+        timeout=90,
+        timeout_detail="Gemini curriculum generation timed out.",
+    )
+    candidates = response_body.get("candidates")
+    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        raise HTTPException(status_code=502, detail="Gemini returned no curriculum content.")
+    content = candidates[0].get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    content_text = "".join(
+        part["text"]
+        for part in parts or []
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    )
+    if not content_text:
+        raise HTTPException(status_code=502, detail="Gemini returned no curriculum content.")
     try:
-        async with httpx.AsyncClient(timeout=90) as client:
-            response = await client.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={"Authorization": f"Bearer {settings.openai_api_key}"},
-                json=request_payload,
-            )
-            response.raise_for_status()
-            response_body = response.json()
-    except httpx.TimeoutException as exc:
-        raise HTTPException(status_code=504, detail="OpenAI curriculum generation timed out.") from exc
-    except httpx.ConnectError as exc:
-        raise HTTPException(status_code=502, detail="Could not connect to the OpenAI API.") from exc
-    except httpx.RequestError as exc:
-        raise HTTPException(status_code=502, detail="The OpenAI API request could not be completed.") from exc
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"OpenAI rejected the curriculum generation request (HTTP {exc.response.status_code}).",
-        ) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=502, detail="OpenAI returned an invalid response.") from exc
-
-    if not isinstance(response_body, dict):
-        raise HTTPException(status_code=502, detail="OpenAI returned an invalid response.")
-    choices = response_body.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise HTTPException(status_code=502, detail="OpenAI returned no curriculum content.")
-    message = choices[0].get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    if not isinstance(content, str) or not content:
-        raise HTTPException(status_code=502, detail="OpenAI returned no curriculum content.")
-    try:
-        return GeneratedCurriculumContent.model_validate_json(content)
+        return GeneratedCurriculumContent.model_validate_json(content_text)
     except ValidationError as exc:
         raise HTTPException(
             status_code=502,
-            detail="OpenAI returned curriculum content that did not match the required structure.",
+            detail="Gemini returned curriculum content that did not match the required structure.",
         ) from exc
 
 

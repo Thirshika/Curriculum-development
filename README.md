@@ -17,8 +17,8 @@ Phase 1–8 implementation of the AI-Powered Curriculum Design & University Revi
 - The Credit Table switches between 3-year and 4-year degree values. Maximum credits are entered manually for each broad course category.
 - The Course Library supports course CRUD, CSV import, and automatically imported courses from supported regulatory PDF tables. Removing a source regulation also removes courses imported from it.
 - Curriculum structures support manually entered course descriptions and credit values; they remain separate from regulatory credit-limit extraction.
-- Admins can generate and edit structured curriculum drafts using the OpenAI API. Draft generation does not approve or publish a curriculum.
-- Curriculum generation sends programme details to OpenAI. Configure `OPENAI_API_KEY` on the backend; `OPENAI_MODEL` defaults to `gpt-4o-mini`. The API key must never be placed in frontend configuration.
+- Admins can generate and edit structured curriculum drafts using the Gemini API. Draft generation does not approve or publish a curriculum.
+- Curriculum generation sends programme details to Gemini. Configure `GEMINI_API_KEY` on the backend; `GEMINI_MODEL` defaults to `gemini-3.6-flash`. The same Gemini configuration powers the Curriculum AI Assistant. API keys must never be placed in frontend configuration.
 - Completed generated drafts can be saved into a searchable curriculum library. Edits create immutable version snapshots and can be exported to DOCX or PDF.
 - Admins can publish a selected version to the active reviewer assigned to that programme's university, optionally with a deadline. Reviewer assignment listing and document downloads are scoped to the authenticated reviewer and university.
 - Reviewers can open their assigned version, save/submit section-level comments with priorities, upload validated PDF/DOCX corrections, request revisions, recommend approval, or reject with a reason. Decisions and review actions are recorded against the immutable assigned version.
@@ -47,7 +47,7 @@ uvicorn app.main:app --reload
 
 Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `backend/.env` to seed the first administrator on startup. To create a local reviewer for dashboard development, also set `REVIEWER_EMAIL`, `REVIEWER_PASSWORD`, `REVIEWER_NAME`, `REVIEWER_UNIVERSITY_NAME`, and `REVIEWER_UNIVERSITY_CODE`. The seeded reviewer is required to change their password at first sign-in. Use unique, strong passwords and a generated `SECRET_KEY`; the example values are for local development only.
 
-Set `OPENAI_API_KEY` in `backend/.env` to enable AI curriculum generation. Programme details are sent to the configured OpenAI model for generation.
+Set `GEMINI_API_KEY` in `backend/.env` to enable AI curriculum generation and the Curriculum AI Assistant. `GEMINI_MODEL` defaults to `gemini-3.6-flash`. The backend loads this file from its own directory regardless of the process working directory; the `GEMINI_API_KEY` environment variable can also be used. Programme details are sent to Gemini for generation, and relevant programme courses, credit requirements, and regulatory rules are provided to the assistant. API keys must never be placed in frontend configuration.
 
 Run the backend authentication and role-isolation checks with `python -m pip install -r requirements-dev.txt` followed by `python -m pytest`.
 
@@ -94,7 +94,7 @@ Open `http://localhost:5173`. Vite proxies `/api` requests to the local FastAPI 
 - `PATCH /api/courses/{id}` and `DELETE /api/courses/{id}` — update or delete a course.
 - `POST /api/courses/import` — validate and import a CSV course catalogue.
 - `GET /api/courses/summary?programme_level=ug|pg` — compare used category credits with effective limits.
-- `POST /api/ai-generation/programmes/{id}` — generate a structured curriculum draft with OpenAI.
+- `POST /api/ai-generation/programmes/{id}` — generate a structured curriculum draft with Gemini.
 - `GET /api/ai-generation/programmes/{id}` — list generation history for a programme.
 - `GET /api/ai-generation/{job_id}` — retrieve a generation job and its draft.
 - `PATCH /api/ai-generation/{job_id}` — edit and save a generated draft.

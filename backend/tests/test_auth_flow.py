@@ -1,3 +1,5 @@
+import asyncio
+import json
 from decimal import Decimal
 
 import pytest
@@ -783,15 +785,218 @@ def test_college_management_scopes_reviewer_accounts(client):
 
 
 
-def test_ai_curriculum_generation_requires_backend_openai_configuration(client, monkeypatch):
+def test_ai_curriculum_generation_requires_backend_gemini_configuration(client, monkeypatch):
     headers = admin_headers(client)
-    monkeypatch.setattr("app.config.settings.openai_api_key", None)
+    monkeypatch.setattr("app.config.settings.gemini_api_key", None)
     response = client.post(
         "/api/ai-generation/programmes/00000000-0000-0000-0000-000000000000",
         headers=headers,
     )
     assert response.status_code == 503
-    assert "OPENAI_API_KEY" in response.json()["detail"]
+    assert "GEMINI_API_KEY" in response.json()["detail"]
+
+
+def test_curriculum_chat_uses_configured_ai_service(client, monkeypatch):
+    headers = admin_headers(client)
+    monkeypatch.setattr("app.config.settings.gemini_api_key", "test-api-key")
+
+    async def fake_chat_with_ai(*, messages, programme_context=None):
+        assert messages == [{"role": "user", "content": "How do I prepare a draft?"}]
+        assert programme_context is None
+        return "Add the programme courses in Course Library first."
+
+    monkeypatch.setattr("app.routers.ai_generation.chat_with_ai", fake_chat_with_ai)
+    response = client.post(
+        "/api/ai-generation/chat",
+        headers=headers,
+        json={"messages": [{"role": "user", "content": "How do I prepare a draft?"}]},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"reply": "Add the programme courses in Course Library first."}
+
+
+def test_curriculum_chat_uses_gemini_backend_configuration(client, monkeypatch):
+    headers = admin_headers(client)
+    monkeypatch.setattr("app.config.settings.gemini_api_key", "test-gemini-api-key")
+    monkeypatch.setattr("app.config.settings.gemini_model", "gemini-test-model")
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": "Gemini assistant reply."}]}}]}
+
+    class FakeAsyncClient:
+        def __init__(self, timeout):
+            assert timeout == 45
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, url, *, headers, json):
+            assert url.endswith("/models/gemini-test-model:generateContent")
+            assert headers == {"x-goog-api-key": "test-gemini-api-key"}
+            assert json["contents"] == [
+                {"role": "user", "parts": [{"text": "Help me generate a curriculum."}]}
+            ]
+            return FakeResponse()
+
+    monkeypatch.setattr("app.curriculum_generation.httpx.AsyncClient", FakeAsyncClient)
+    response = client.post(
+        "/api/ai-generation/chat",
+        headers=headers,
+        json={"messages": [{"role": "user", "content": "Help me generate a curriculum."}]},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"reply": "Gemini assistant reply."}
+
+
+def test_curriculum_generation_uses_gemini_structured_output(monkeypatch):
+    from app.curriculum_generation import generate_curriculum_with_gemini
+
+    monkeypatch.setattr("app.config.settings.gemini_api_key", "test-gemini-api-key")
+    curriculum = {
+        "programme_overview": "A concise overview of the programme for this generated test curriculum.",
+        "programme_educational_objectives": ["Prepare learners for advanced academic study."],
+        "programme_outcomes": [{"code": "PO1", "statement": "Apply foundational academic knowledge."}],
+        "programme_specific_outcomes": [{"code": "PSO1", "statement": "Apply subject-specific learning methods."}],
+        "semesters": [{
+            "semester_number": 1,
+            "title": "Foundation semester",
+            "courses": [{
+                "course_code": "TEST101",
+                "title": "Foundations",
+                "category": "Core",
+                "credits": 3,
+                "description": "A foundational course for this structured output test.",
+                "learning_objectives": ["Understand foundational concepts."],
+                "course_outcomes": [{"code": "CO1", "statement": "Explain foundational academic concepts."}],
+                "units": [{"unit_number": 1, "title": "Core concepts", "topics": ["Foundations"]}],
+                "teaching_methods": ["Seminar"],
+                "assessment_methods": ["Assignment"],
+                "learning_resources": ["Course text"],
+            }],
+        }],
+        "co_po_mapping": [{"course_code": "TEST101", "course_outcome_code": "CO1", "programme_outcome_codes": ["PO1"]}],
+        "co_pso_mapping": [{"course_code": "TEST101", "course_outcome_code": "CO1", "programme_outcome_codes": ["PSO1"]}],
+    }
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": json.dumps(curriculum)}]}}]}
+
+    class FakeAsyncClient:
+        def __init__(self, timeout):
+            assert timeout == 90
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, url, *, headers, json):
+            assert url.endswith("/models/gemini-3.6-flash:generateContent")
+            assert headers == {"x-goog-api-key": "test-gemini-api-key"}
+            assert json["generationConfig"]["responseMimeType"] == "application/json"
+            assert json["generationConfig"]["responseJsonSchema"]["type"] == "object"
+            return FakeResponse()
+
+    monkeypatch.setattr("app.curriculum_generation.httpx.AsyncClient", FakeAsyncClient)
+    result = asyncio.run(
+        generate_curriculum_with_gemini(
+            model="gemini-3.6-flash",
+            programme={"programme_name": "Test"},
+            course_library=[],
+            credit_table=None,
+        )
+    )
+
+    assert result.semesters[0].courses[0].course_code == "TEST101"
+
+
+def test_curriculum_chat_receives_selected_programme_context(client, monkeypatch):
+    headers = admin_headers(client)
+    university = client.get("/api/universities", headers=headers).json()[0]
+    programme = client.post(
+        "/api/programmes",
+        headers=headers,
+        json={
+            "university_id": university["id"],
+            "name": "Assistant Context Programme",
+            "degree_type": "B.Sc.",
+            "level": "ug",
+            "duration_years": 3,
+            "semester_count": 6,
+            "academic_year": "2026-2027",
+        },
+    )
+    assert programme.status_code == 201, programme.text
+    monkeypatch.setattr("app.config.settings.gemini_api_key", "test-api-key")
+
+    async def fake_chat_with_ai(*, messages, programme_context=None):
+        assert programme_context["institution"]["programme_name"] == "Assistant Context Programme"
+        assert programme_context["institution"]["semester_count"] == 6
+        assert programme_context["courses_by_semester"] == []
+        assert "credit_requirements" in programme_context
+        assert programme_context["regulatory_guidelines"] == []
+        return "This programme has six semesters."
+
+    monkeypatch.setattr("app.routers.ai_generation.chat_with_ai", fake_chat_with_ai)
+    response = client.post(
+        "/api/ai-generation/chat",
+        headers=headers,
+        json={
+            "programme_id": programme.json()["id"],
+            "messages": [{"role": "user", "content": "Show semester-wise subjects."}],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"reply": "This programme has six semesters."}
+
+
+def test_chat_system_prompt_uses_general_and_regulatory_knowledge(monkeypatch):
+    from app.curriculum_generation import build_chat_system_prompt
+
+    prompt = build_chat_system_prompt({"institution": {"programme_name": "Test Programme"}})
+
+    assert "general ai knowledge and reasoning" in prompt.lower()
+    assert "nep 2020" in prompt.lower()
+    assert "ugc guidelines" in prompt.lower()
+    assert "ncrf" in prompt.lower()
+    assert "application data" in prompt.lower()
+    assert "do not limit yourself to the content available inside this website" in prompt.lower()
+
+
+def test_curriculum_chat_requires_admin_and_valid_conversation(client):
+    reviewer_login = client.post(
+        "/api/auth/login",
+        json={"email": "reviewer@example.com", "password": "reviewer-test-password"},
+    )
+    reviewer_headers = {"Authorization": "Bearer " + reviewer_login.json()["access_token"]}
+    unauthorized = client.post(
+        "/api/ai-generation/chat",
+        headers=reviewer_headers,
+        json={"messages": [{"role": "user", "content": "Help"}]},
+    )
+    invalid = client.post(
+        "/api/ai-generation/chat",
+        headers=admin_headers(client),
+        json={"messages": [{"role": "assistant", "content": "I can help."}]},
+    )
+
+    assert unauthorized.status_code == 403
+    assert invalid.status_code == 422
 
 
 def test_regulatory_course_flow_and_manual_curriculum_structure(client):
@@ -1339,6 +1544,34 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
             "academic_year": "2027-2028",
         },
     ).json()
+    course_library = client.put(
+        f"/api/courses/library/{programme['id']}",
+        headers=headers,
+        json={
+            "course_name": "B.A. Library Test",
+            "course_code": "LIBCOURSE",
+            "faculty_school": "Arts",
+            "department": "Humanities",
+            "description": "A test programme course catalogue.",
+            "regulation_year": "2027",
+            "academic_year": "2027-2028",
+            "status": "active",
+            "papers": [{
+                "semester": 1,
+                "paper_code": "LIB101",
+                "paper_title": "Foundations",
+                "paper_type": "Theory",
+                "category": "Core",
+                "lecture_hours": 3,
+                "tutorial_hours": 0,
+                "practical_hours": 0,
+                "internal_marks": 20,
+                "external_marks": 80,
+                "credits": 120,
+            }],
+        },
+    )
+    assert course_library.status_code == 200, course_library.text
     generated_payload = {
         "programme_overview": "A complete one-semester programme draft prepared for library review.",
         "programme_educational_objectives": ["Prepare learners for advanced academic study."],
@@ -1365,11 +1598,20 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
         "co_pso_mapping": [{"course_code": "LIB101", "course_outcome_code": "CO1", "programme_outcome_codes": ["PSO1"]}],
     }
 
-    async def fake_openai_generation(*, model, programme):
+    async def fake_gemini_generation(
+        *,
+        model,
+        programme,
+        course_library,
+        credit_table,
+        sample_curriculum=None,
+    ):
+        assert model == "gemini-3.6-flash"
+        assert [course["course_code"] for course in course_library] == ["LIB101"]
         return GeneratedCurriculumContent.model_validate(generated_payload)
 
-    monkeypatch.setattr("app.config.settings.openai_api_key", "test-api-key")
-    monkeypatch.setattr("app.routers.ai_generation.generate_curriculum_with_openai", fake_openai_generation)
+    monkeypatch.setattr("app.config.settings.gemini_api_key", "test-api-key")
+    monkeypatch.setattr("app.routers.ai_generation.generate_curriculum_with_gemini", fake_gemini_generation)
     generation = client.post(f"/api/ai-generation/programmes/{programme['id']}", headers=headers)
     assert generation.status_code == 201, generation.text
     generation_job = generation.json()

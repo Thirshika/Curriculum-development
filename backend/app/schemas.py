@@ -861,6 +861,28 @@ class CurriculumGenerationResponse(BaseModel):
     updated_at: datetime
 
 
+class CurriculumChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=2000)
+
+
+class CurriculumChatRequest(BaseModel):
+    messages: list[CurriculumChatMessage] = Field(min_length=1, max_length=12)
+    programme_id: uuid.UUID | None = None
+
+    @model_validator(mode="after")
+    def validate_chat_messages(self):
+        if self.messages[-1].role != "user":
+            raise ValueError("The most recent chat message must be from the user.")
+        if sum(len(message.content) for message in self.messages) > 12000:
+            raise ValueError("The conversation is too long. Start a new chat.")
+        return self
+
+
+class CurriculumChatResponse(BaseModel):
+    reply: str
+
+
 class CurriculumLibraryCreate(BaseModel):
     generation_job_id: uuid.UUID
     title: str | None = Field(default=None, min_length=2, max_length=240)

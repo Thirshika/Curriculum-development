@@ -4,19 +4,138 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from pydantic import ValidationError
+from sqlalchemy import and_, or_
 
 from app.config import settings
-from app.curriculum_generation import build_credit_distribution, generate_curriculum_with_openai, validate_curriculum
+from app.curriculum_generation import (
+    build_credit_distribution,
+    chat_with_ai,
+    generate_curriculum_with_gemini,
+    validate_curriculum,
+)
 from app.dependencies import DbSession, require_role
-from app.models import CurriculumGenerationJob, Programme, User, UserRole
+from app.models import (
+    CurriculumGenerationJob,
+    Programme,
+    RegulatoryDocument,
+    RegulatoryDocumentStatus,
+    RegulatoryRule,
+    RuleVerificationStatus,
+    User,
+    UserRole,
+)
 from app.regulatory import extract_pdf_pages
 from app.routers.courses import programme_courses
 from app.routers.credit_table import get_programme_credit_table
-from app.schemas import CurriculumDraftContent, CurriculumGenerationResponse, GeneratedCurriculumContent
+from app.schemas import (
+    CurriculumChatRequest,
+    CurriculumChatResponse,
+    CurriculumDraftContent,
+    CurriculumGenerationResponse,
+    GeneratedCurriculumContent,
+)
 
 router = APIRouter(prefix="/api/ai-generation", tags=["ai-generation"])
 AdminUser = Annotated[User, Depends(require_role(UserRole.ADMIN))]
 MAX_SAMPLE_TEXT_CHARS = 30_000
+
+
+@router.post("/chat", response_model=CurriculumChatResponse)
+async def curriculum_chat(
+    payload: CurriculumChatRequest,
+    db: DbSession,
+    admin: AdminUser,
+) -> CurriculumChatResponse:
+    programme_context = None
+    if payload.programme_id is not None:
+        programme = programme_query(db, payload.programme_id)
+        if programme is None:
+            raise HTTPException(status_code=404, detail="Programme not found")
+        courses = [
+            course
+            for course in programme_courses(db, programme)
+            if course.status in {"active", "draft"}
+        ]
+        credit_table = get_programme_credit_table(db, programme)
+        regulatory_rules = (
+            db.query(RegulatoryRule)
+            .join(RegulatoryDocument)
+            .filter(
+                RegulatoryDocument.status == RegulatoryDocumentStatus.READY,
+                RegulatoryRule.verification_status != RuleVerificationStatus.REJECTED,
+                or_(
+                    RegulatoryDocument.programme_level == programme.level.value,
+                    and_(
+                        RegulatoryDocument.programme_level.is_(None),
+                        RegulatoryDocument.applicability.ilike("all applicable programmes"),
+                    ),
+                ),
+                or_(
+                    RegulatoryDocument.university_id.is_(None),
+                    RegulatoryDocument.university_id == programme.university_id,
+                ),
+            )
+            .order_by(RegulatoryRule.created_at.desc())
+            .limit(20)
+            .all()
+        )
+        programme_context = {
+            "institution": {
+                "university": programme.university.name,
+                "programme_name": programme.name,
+                "degree_type": programme.degree_type,
+                "specialization": programme.specialization,
+                "academic_year": programme.academic_year,
+                "level": programme.level.value,
+                "duration_years": str(programme.duration_years),
+                "semester_count": programme.semester_count,
+                "qualification_level": programme.qualification_level,
+            },
+            "courses_by_semester": [
+                {
+                    "semester": course.semester,
+                    "course_code": course.course_code,
+                    "subject": course.name,
+                    "category": course.category,
+                    "credits": str(course.credits),
+                }
+                for course in courses
+            ],
+            "credit_requirements": (
+                credit_table.model_dump(mode="json") if credit_table is not None else None
+            ),
+            "regulatory_guidelines": [
+                {
+                    "document": rule.document.title,
+                    "issuing_authority": rule.document.issuing_authority,
+                    "year": rule.document.year,
+                    "clause": rule.clause,
+                    "page": rule.page_number,
+                    "rule_type": rule.rule_type,
+                    "verification_status": rule.verification_status.value,
+                    "text": rule.text[:1200],
+                }
+                for rule in regulatory_rules
+            ],
+            "programme_summary": {
+                "core_courses": sum(1 for course in courses if course.category.lower() == "core"),
+                "elective_courses": sum(1 for course in courses if course.category.lower() == "elective"),
+                "total_courses": len(courses),
+            },
+            "application_data_source": [
+                "programme record",
+                "course library",
+                "credit table",
+                "regulatory rules",
+                "conversation history",
+            ],
+        }
+
+    reply = await chat_with_ai(
+        messages=[message.model_dump() for message in payload.messages],
+        programme_context=programme_context,
+    )
+    return CurriculumChatResponse(reply=reply)
 
 
 def programme_query(db: DbSession, programme_id: uuid.UUID) -> Programme | None:
@@ -80,10 +199,10 @@ async def generate_programme_curriculum(
     admin: AdminUser,
     sample_curriculum: UploadFile | None = File(default=None),
 ) -> CurriculumGenerationResponse:
-    if not settings.openai_api_key:
+    if not settings.gemini_api_key:
         raise HTTPException(
             status_code=503,
-            detail="Curriculum generation is unavailable until OPENAI_API_KEY is configured on the backend.",
+            detail="Curriculum generation is unavailable until GEMINI_API_KEY is configured on the backend.",
         )
     programme = programme_query(db, programme_id)
     if programme is None:
@@ -126,7 +245,7 @@ async def generate_programme_curriculum(
         programme_id=programme.id,
         created_by=admin.id,
         status="generating",
-        model=settings.openai_model,
+        model=settings.gemini_model,
     )
     db.add(job)
     db.commit()
@@ -160,7 +279,7 @@ async def generate_programme_curriculum(
         else None
     )
     try:
-        generated = await generate_curriculum_with_openai(
+        generated = await generate_curriculum_with_gemini(
             model=job.model,
             programme=programme_input,
             course_library=course_library,

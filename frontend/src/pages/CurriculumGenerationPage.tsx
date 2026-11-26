@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import axios from "axios";
-import { ArrowUpRight, Library, LoaderCircle, Save, Sparkles, Upload, X } from "lucide-react";
+import { ArrowUpRight, Library, LoaderCircle, MessageCircle, Minus, Save, Send, Sparkles, Upload, X } from "lucide-react";
 import { Link } from "react-router-dom";
 import api from "../api/client";
 import PortalLayout from "../components/PortalLayout";
@@ -16,6 +16,18 @@ function toEditorValue(job: CurriculumGeneration) {
   return job.curriculum ? JSON.stringify(job.curriculum, null, 2) : "";
 }
 
+type ChatMessage = {
+  role: "user" | "assistant";
+  content: string;
+};
+
+const suggestedQuestions = [
+  "How do I generate a curriculum?",
+  "Show semester-wise subjects.",
+  "Explain credit requirements.",
+  "Help me understand regulatory guidelines.",
+];
+
 export default function CurriculumGenerationPage() {
   const [programmes, setProgrammes] = useState<Programme[]>([]);
   const [programmeId, setProgrammeId] = useState("");
@@ -29,6 +41,13 @@ export default function CurriculumGenerationPage() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [libraryIds, setLibraryIds] = useState<string[]>([]);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [chatInput, setChatInput] = useState("");
+  const [chatBusy, setChatBusy] = useState(false);
+  const [chatError, setChatError] = useState("");
+  const [chatOpen, setChatOpen] = useState(false);
+  const chatEndRef = useRef<HTMLDivElement>(null);
+  const selectedProgramme = programmes.find((programme) => programme.id === programmeId);
 
   const loadGenerations = useCallback(async (id: string) => {
     if (!id) {
@@ -149,6 +168,33 @@ export default function CurriculumGenerationPage() {
     }
   }
 
+  async function sendChatMessage(message: string) {
+    const content = message.trim();
+    if (!content || chatBusy) return;
+
+    const nextMessages = [...chatMessages, { role: "user" as const, content }].slice(-12);
+    setChatMessages(nextMessages);
+    setChatInput("");
+    setChatError("");
+    setChatBusy(true);
+    try {
+      const { data } = await api.post<{ reply: string }>("/ai-generation/chat", {
+        messages: nextMessages,
+        ...(selectedProgramme ? { programme_id: selectedProgramme.id } : {}),
+      });
+      const assistantMessage: ChatMessage = { role: "assistant", content: data.reply };
+      setChatMessages((current) => [...current, assistantMessage].slice(-12));
+    } catch (reason) {
+      setChatError(getErrorMessage(reason));
+    } finally {
+      setChatBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [chatMessages, chatBusy, chatOpen]);
+
   return <PortalLayout role="admin">
     <div className="flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
       <div>
@@ -235,5 +281,70 @@ export default function CurriculumGenerationPage() {
         </label>
       </div>}
     </section>}
+
+    <div className="fixed bottom-4 right-4 z-40 sm:bottom-6 sm:right-6">
+      {chatOpen ? <section
+        role="dialog"
+        aria-labelledby="curriculum-assistant-heading"
+        className="flex h-[min(680px,calc(100dvh-2rem))] w-[calc(100vw-2rem)] max-w-[440px] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
+      >
+        <header className="flex shrink-0 items-center justify-between gap-3 bg-navy px-4 py-3.5 text-white sm:px-5">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-white/15"><MessageCircle size={19} /></div>
+            <div className="min-w-0">
+              <h2 id="curriculum-assistant-heading" className="truncate text-sm font-bold sm:text-base">Curriculum AI Assistant</h2>
+              <p className="mt-0.5 text-[11px] text-blue-100">Ask any question or get curriculum help</p>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            <button type="button" onClick={() => setChatOpen(false)} aria-label="Minimize chatbot" title="Minimize" className="rounded-lg p-2 text-blue-100 hover:bg-white/15 hover:text-white"><Minus size={18} /></button>
+            <button type="button" onClick={() => setChatOpen(false)} aria-label="Close chatbot" title="Close" className="rounded-lg p-2 text-blue-100 hover:bg-white/15 hover:text-white"><X size={18} /></button>
+          </div>
+        </header>
+        <div className="flex min-h-0 flex-1 flex-col p-3 sm:p-4">
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto rounded-xl bg-slate-50 p-3 sm:p-4" aria-live="polite">
+            {chatMessages.length === 0 && <div className="flex gap-2.5">
+              <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-blue-100 text-navy"><Sparkles size={16} /></span>
+              <p className="max-w-[85%] rounded-2xl rounded-tl-sm bg-white px-3.5 py-3 text-sm leading-6 text-slate-700 shadow-sm">
+                Hello! I&apos;m your AI Assistant. Ask me anything, or get help with curriculum design!
+              </p>
+            </div>}
+            {chatMessages.map((message, index) => <div key={`${index}-${message.role}`} className={`flex gap-2.5 ${message.role === "user" ? "justify-end" : ""}`}>
+              {message.role === "assistant" && <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-blue-100 text-navy"><Sparkles size={16} /></span>}
+              <p className={`max-w-[85%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-3 text-sm leading-6 ${message.role === "user" ? "rounded-tr-sm bg-navy text-white" : "rounded-tl-sm bg-white text-slate-700 shadow-sm"}`}>{message.content}</p>
+            </div>)}
+            {chatBusy && <div className="flex items-center gap-2 text-sm text-slate-500"><LoaderCircle className="animate-spin" size={16} />Thinking…</div>}
+            <div ref={chatEndRef} />
+          </div>
+          {chatMessages.length === 0 && <div className="mt-3 flex flex-wrap gap-2">
+            {suggestedQuestions.map((question) => <button key={question} type="button" disabled={chatBusy} onClick={() => void sendChatMessage(question)} className="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-left text-xs font-medium text-slate-600 hover:border-blue-200 hover:bg-blue-50 hover:text-navy disabled:opacity-50">{question}</button>)}
+          </div>}
+          {chatError && <p role="alert" className="mt-2 text-xs text-rose-700">{chatError}</p>}
+          <form className="mt-3 flex shrink-0 gap-2" onSubmit={(event) => { event.preventDefault(); void sendChatMessage(chatInput); }}>
+            <input
+              className="form-input min-w-0 flex-1"
+              aria-label="Message the curriculum assistant"
+              placeholder="Ask a question…"
+              value={chatInput}
+              maxLength={2000}
+              onChange={(event) => setChatInput(event.target.value)}
+              disabled={chatBusy}
+            />
+            <button type="submit" disabled={!chatInput.trim() || chatBusy} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-navy px-3.5 py-2.5 text-sm font-semibold text-white hover:bg-[#102f5e] disabled:cursor-not-allowed disabled:opacity-50" aria-label="Send message">
+              <Send size={16} /><span className="hidden sm:inline">Send</span>
+            </button>
+          </form>
+          <p className="mt-2 shrink-0 text-[11px] text-slate-400">AI responses can be inaccurate. Verify curriculum and regulatory details before relying on them.</p>
+        </div>
+      </section> : <button
+        type="button"
+        onClick={() => setChatOpen(true)}
+        aria-label="Open Curriculum AI Assistant"
+        title="Curriculum AI Assistant"
+        className="grid h-14 w-14 place-items-center rounded-full bg-navy text-white shadow-lg transition hover:-translate-y-0.5 hover:bg-[#102f5e] hover:shadow-xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-navy sm:h-16 sm:w-16"
+      >
+        <MessageCircle size={27} />
+      </button>}
+    </div>
   </PortalLayout>;
 }

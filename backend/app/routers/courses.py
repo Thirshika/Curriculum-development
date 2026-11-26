@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.dependencies import DbSession, require_role
 from app.models import Course, Programme, User, UserRole
-from app.routers.credit_table import get_programme_credit_table
+from app.routers.credit_table import get_credit_table, get_programme_credit_table
 from app.schemas import (
     CourseCatalogueRow,
     CourseCategorySummary,

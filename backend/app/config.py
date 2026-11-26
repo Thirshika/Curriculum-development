@@ -26,10 +26,14 @@ class Settings(BaseSettings):
     regulatory_max_upload_bytes: int = 25 * 1024 * 1024
     review_storage_dir: Path = Path("./private_uploads/reviews")
     review_max_upload_bytes: int = 25 * 1024 * 1024
-    openai_api_key: str | None = None
-    openai_model: str = "gpt-4o-mini"
+    gemini_api_key: str | None = None
+    gemini_model: str = "gemini-3.6-flash"
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=Path(__file__).resolve().parents[1] / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     @model_validator(mode="after")
     def validate_production_settings(self):
