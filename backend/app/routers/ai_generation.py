@@ -1,20 +1,27 @@
 import uuid
+import asyncio
+import json
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from pydantic import ValidationError
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, cast, or_
+from sqlalchemy.types import String as SqlString
+from starlette.responses import StreamingResponse
 
 from app.config import settings
+from app.curriculum_exports import render_ai_reply_docx, render_ai_reply_pdf
 from app.curriculum_generation import (
     build_credit_distribution,
     chat_with_ai,
     generate_curriculum_with_gemini,
+    stream_chat_with_ai,
     validate_curriculum,
 )
 from app.dependencies import DbSession, require_role
 from app.models import (
+    AIChatSession,
     CurriculumGenerationJob,
     Programme,
     RegulatoryDocument,
@@ -23,6 +30,7 @@ from app.models import (
     RuleVerificationStatus,
     User,
     UserRole,
+    utc_now,
 )
 from app.regulatory import extract_pdf_pages
 from app.routers.courses import programme_courses
@@ -30,6 +38,10 @@ from app.routers.credit_table import get_programme_credit_table
 from app.schemas import (
     CurriculumChatRequest,
     CurriculumChatResponse,
+    AIChatTitleUpdate,
+    AIChatDetail,
+    CurriculumChatExportRequest,
+    AIChatSummary,
     CurriculumDraftContent,
     CurriculumGenerationResponse,
     GeneratedCurriculumContent,
@@ -37,7 +49,94 @@ from app.schemas import (
 
 router = APIRouter(prefix="/api/ai-generation", tags=["ai-generation"])
 AdminUser = Annotated[User, Depends(require_role(UserRole.ADMIN))]
-MAX_SAMPLE_TEXT_CHARS = 30_000
+MAX_SAMPLE_TEXT_CHARS = 200_000
+
+
+def programme_chat_context(db: DbSession, programme_id: uuid.UUID | None) -> dict | None:
+    if programme_id is None:
+        return None
+    programme = programme_query(db, programme_id)
+    if programme is None:
+        raise HTTPException(status_code=404, detail="Programme not found")
+    courses = [
+        course
+        for course in programme_courses(db, programme)
+        if course.status in {"active", "draft"}
+    ]
+    credit_table = get_programme_credit_table(db, programme)
+    regulatory_rules = (
+        db.query(RegulatoryRule)
+        .join(RegulatoryDocument)
+        .filter(
+            RegulatoryDocument.status == RegulatoryDocumentStatus.READY,
+            RegulatoryRule.verification_status != RuleVerificationStatus.REJECTED,
+            or_(
+                RegulatoryDocument.programme_level == programme.level.value,
+                and_(
+                    RegulatoryDocument.programme_level.is_(None),
+                    RegulatoryDocument.applicability.ilike("all applicable programmes"),
+                ),
+            ),
+            or_(
+                RegulatoryDocument.university_id.is_(None),
+                RegulatoryDocument.university_id == programme.university_id,
+            ),
+        )
+        .order_by(RegulatoryRule.created_at.desc())
+        .limit(20)
+        .all()
+    )
+    return {
+        "institution": {
+            "university": programme.university.name,
+            "programme_name": programme.name,
+            "degree_type": programme.degree_type,
+            "specialization": programme.specialization,
+            "academic_year": programme.academic_year,
+            "level": programme.level.value,
+            "duration_years": str(programme.duration_years),
+            "semester_count": programme.semester_count,
+            "qualification_level": programme.qualification_level,
+        },
+        "courses_by_semester": [
+            {
+                "semester": course.semester,
+                "course_code": course.course_code,
+                "subject": course.name,
+                "category": course.category,
+                "credits": str(course.credits),
+            }
+            for course in courses
+        ],
+        "credit_requirements": (
+            credit_table.model_dump(mode="json") if credit_table is not None else None
+        ),
+        "regulatory_guidelines": [
+            {
+                "document": rule.document.title,
+                "issuing_authority": rule.document.issuing_authority,
+                "year": rule.document.year,
+                "clause": rule.clause,
+                "page": rule.page_number,
+                "rule_type": rule.rule_type,
+                "verification_status": rule.verification_status.value,
+                "text": rule.text[:1200],
+            }
+            for rule in regulatory_rules
+        ],
+        "programme_summary": {
+            "core_courses": sum(1 for course in courses if course.category.lower() == "core"),
+            "elective_courses": sum(1 for course in courses if course.category.lower() == "elective"),
+            "total_courses": len(courses),
+        },
+        "application_data_source": [
+            "programme record",
+            "course library",
+            "credit table",
+            "regulatory rules",
+            "conversation history",
+        ],
+    }
 
 
 @router.post("/chat", response_model=CurriculumChatResponse)
@@ -46,96 +145,236 @@ async def curriculum_chat(
     db: DbSession,
     admin: AdminUser,
 ) -> CurriculumChatResponse:
-    programme_context = None
-    if payload.programme_id is not None:
-        programme = programme_query(db, payload.programme_id)
-        if programme is None:
-            raise HTTPException(status_code=404, detail="Programme not found")
-        courses = [
-            course
-            for course in programme_courses(db, programme)
-            if course.status in {"active", "draft"}
-        ]
-        credit_table = get_programme_credit_table(db, programme)
-        regulatory_rules = (
-            db.query(RegulatoryRule)
-            .join(RegulatoryDocument)
-            .filter(
-                RegulatoryDocument.status == RegulatoryDocumentStatus.READY,
-                RegulatoryRule.verification_status != RuleVerificationStatus.REJECTED,
-                or_(
-                    RegulatoryDocument.programme_level == programme.level.value,
-                    and_(
-                        RegulatoryDocument.programme_level.is_(None),
-                        RegulatoryDocument.applicability.ilike("all applicable programmes"),
-                    ),
-                ),
-                or_(
-                    RegulatoryDocument.university_id.is_(None),
-                    RegulatoryDocument.university_id == programme.university_id,
-                ),
-            )
-            .order_by(RegulatoryRule.created_at.desc())
-            .limit(20)
-            .all()
+    chat_session = None
+    if payload.chat_id is not None:
+        chat_session = (
+            db.query(AIChatSession)
+            .filter(AIChatSession.id == payload.chat_id, AIChatSession.user_id == admin.id)
+            .first()
         )
-        programme_context = {
-            "institution": {
-                "university": programme.university.name,
-                "programme_name": programme.name,
-                "degree_type": programme.degree_type,
-                "specialization": programme.specialization,
-                "academic_year": programme.academic_year,
-                "level": programme.level.value,
-                "duration_years": str(programme.duration_years),
-                "semester_count": programme.semester_count,
-                "qualification_level": programme.qualification_level,
-            },
-            "courses_by_semester": [
-                {
-                    "semester": course.semester,
-                    "course_code": course.course_code,
-                    "subject": course.name,
-                    "category": course.category,
-                    "credits": str(course.credits),
-                }
-                for course in courses
-            ],
-            "credit_requirements": (
-                credit_table.model_dump(mode="json") if credit_table is not None else None
-            ),
-            "regulatory_guidelines": [
-                {
-                    "document": rule.document.title,
-                    "issuing_authority": rule.document.issuing_authority,
-                    "year": rule.document.year,
-                    "clause": rule.clause,
-                    "page": rule.page_number,
-                    "rule_type": rule.rule_type,
-                    "verification_status": rule.verification_status.value,
-                    "text": rule.text[:1200],
-                }
-                for rule in regulatory_rules
-            ],
-            "programme_summary": {
-                "core_courses": sum(1 for course in courses if course.category.lower() == "core"),
-                "elective_courses": sum(1 for course in courses if course.category.lower() == "elective"),
-                "total_courses": len(courses),
-            },
-            "application_data_source": [
-                "programme record",
-                "course library",
-                "credit table",
-                "regulatory rules",
-                "conversation history",
-            ],
-        }
+        if chat_session is None:
+            raise HTTPException(status_code=404, detail="Chat not found.")
+
+    programme_context = programme_chat_context(db, payload.programme_id)
 
     reply = await chat_with_ai(
-        messages=[message.model_dump() for message in payload.messages],
+        messages=[{"role": message.role, "content": message.content} for message in payload.messages],
         programme_context=programme_context,
+        attachments=[attachment.model_dump() for attachment in payload.attachments],
     )
-    return CurriculumChatResponse(reply=reply)
+    if chat_session is None:
+        first_user_message = next(message.content.strip() for message in payload.messages if message.role == "user")
+        chat_session = AIChatSession(
+            user_id=admin.id,
+            title=first_user_message[:120] or "New chat",
+            programme_id=payload.programme_id,
+        )
+    chat_session.messages = [
+        message.model_dump(mode="json") for message in payload.messages[-39:]
+    ] + [{"role": "assistant", "content": reply, "attachments": []}]
+    chat_session.programme_id = payload.programme_id
+    chat_session.updated_at = utc_now()
+    db.add(chat_session)
+    db.commit()
+    db.refresh(chat_session)
+    return CurriculumChatResponse(reply=reply, chat_id=chat_session.id)
+
+
+@router.post("/chat/stream")
+async def curriculum_chat_stream(
+    payload: CurriculumChatRequest,
+    db: DbSession,
+    admin: AdminUser,
+) -> StreamingResponse:
+    if not settings.gemini_api_key:
+        raise HTTPException(status_code=503, detail="GEMINI_API_KEY is not configured on the backend.")
+
+    chat_session = None
+    if payload.chat_id is not None:
+        chat_session = (
+            db.query(AIChatSession)
+            .filter(AIChatSession.id == payload.chat_id, AIChatSession.user_id == admin.id)
+            .first()
+        )
+        if chat_session is None:
+            raise HTTPException(status_code=404, detail="Chat not found.")
+
+    programme_context = programme_chat_context(db, payload.programme_id)
+    if chat_session is None:
+        first_user_message = next(message.content.strip() for message in payload.messages if message.role == "user")
+        chat_session = AIChatSession(
+            user_id=admin.id,
+            title=first_user_message[:120] or "New chat",
+            programme_id=payload.programme_id,
+        )
+    saved_messages = [message.model_dump(mode="json") for message in payload.messages[-39:]]
+    chat_session.messages = saved_messages
+    chat_session.programme_id = payload.programme_id
+    chat_session.updated_at = utc_now()
+    db.add(chat_session)
+    db.commit()
+    db.refresh(chat_session)
+
+    async def stream_events():
+        reply_parts: list[str] = []
+        completed = False
+        yield f"data: {json.dumps({'type': 'start', 'chat_id': str(chat_session.id)})}\n\n"
+        try:
+            async for event in stream_chat_with_ai(
+                messages=[{"role": message.role, "content": message.content} for message in payload.messages],
+                programme_context=programme_context,
+                attachments=[attachment.model_dump() for attachment in payload.attachments],
+            ):
+                if event["type"] == "delta":
+                    reply_parts.append(event["text"])
+                elif event["type"] == "complete":
+                    reply = "".join(reply_parts)
+                    chat_session.messages = saved_messages + [{
+                        "role": "assistant",
+                        "content": reply,
+                        "attachments": [],
+                    }]
+                    chat_session.messages = chat_session.messages[-40:]
+                    chat_session.updated_at = utc_now()
+                    db.add(chat_session)
+                    db.commit()
+                    completed = True
+                    event["chat_id"] = str(chat_session.id)
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        except HTTPException as exc:
+            yield f"data: {json.dumps({'type': 'error', 'detail': exc.detail}, ensure_ascii=False)}\n\n"
+        finally:
+            partial_reply = "".join(reply_parts)
+            if not completed and partial_reply.strip():
+                chat_session.messages = saved_messages + [{
+                    "role": "assistant",
+                    "content": partial_reply,
+                    "attachments": [],
+                }]
+                chat_session.messages = chat_session.messages[-40:]
+                chat_session.updated_at = utc_now()
+                db.add(chat_session)
+                db.commit()
+
+    return StreamingResponse(
+        stream_events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/chat/export")
+def download_ai_chat_reply(
+    payload: CurriculumChatExportRequest,
+    _admin: AdminUser,
+    file_format: Literal["docx", "pdf"] = Query(alias="format"),
+) -> Response:
+    if file_format == "docx":
+        content = render_ai_reply_docx(payload.content)
+        media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    else:
+        content = render_ai_reply_pdf(payload.content)
+        media_type = "application/pdf"
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="curriculum-ai-reply.{file_format}"'},
+    )
+
+
+@router.get("/chats", response_model=list[AIChatSummary])
+def list_chat_sessions(
+    db: DbSession,
+    admin: AdminUser,
+    limit: int = Query(default=30, ge=1, le=100),
+    search: str | None = Query(default=None, max_length=120),
+) -> list[AIChatSummary]:
+    query = db.query(AIChatSession).filter(AIChatSession.user_id == admin.id)
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                AIChatSession.title.ilike(pattern),
+                cast(AIChatSession.messages, SqlString).ilike(pattern),
+            )
+        )
+    sessions = query.order_by(AIChatSession.updated_at.desc()).limit(limit).all()
+    return [
+        AIChatSummary(
+            id=session.id,
+            title=session.title,
+            programme_id=session.programme_id,
+            updated_at=session.updated_at,
+        )
+        for session in sessions
+    ]
+
+
+@router.get("/chats/{chat_id}", response_model=AIChatDetail)
+def get_chat_session(
+    chat_id: uuid.UUID,
+    db: DbSession,
+    admin: AdminUser,
+) -> AIChatDetail:
+    session = (
+        db.query(AIChatSession)
+        .filter(AIChatSession.id == chat_id, AIChatSession.user_id == admin.id)
+        .first()
+    )
+    if session is None:
+        raise HTTPException(status_code=404, detail="Chat not found.")
+    return AIChatDetail(
+        id=session.id,
+        title=session.title,
+        programme_id=session.programme_id,
+        updated_at=session.updated_at,
+        messages=session.messages,
+    )
+
+
+@router.patch("/chats/{chat_id}", response_model=AIChatSummary)
+def rename_chat_session(
+    chat_id: uuid.UUID,
+    payload: AIChatTitleUpdate,
+    db: DbSession,
+    admin: AdminUser,
+) -> AIChatSummary:
+    session = (
+        db.query(AIChatSession)
+        .filter(AIChatSession.id == chat_id, AIChatSession.user_id == admin.id)
+        .first()
+    )
+    if session is None:
+        raise HTTPException(status_code=404, detail="Chat not found.")
+    session.title = payload.title
+    session.updated_at = utc_now()
+    db.add(session)
+    db.commit()
+    db.refresh(session)
+    return AIChatSummary(
+        id=session.id,
+        title=session.title,
+        programme_id=session.programme_id,
+        updated_at=session.updated_at,
+    )
+
+
+@router.delete("/chats/{chat_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_chat_session(
+    chat_id: uuid.UUID,
+    db: DbSession,
+    admin: AdminUser,
+) -> Response:
+    session = (
+        db.query(AIChatSession)
+        .filter(AIChatSession.id == chat_id, AIChatSession.user_id == admin.id)
+        .first()
+    )
+    if session is None:
+        raise HTTPException(status_code=404, detail="Chat not found.")
+    db.delete(session)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 def programme_query(db: DbSession, programme_id: uuid.UUID) -> Programme | None:
@@ -228,7 +467,14 @@ async def generate_programme_curriculum(
                 status_code=422,
                 detail="No selectable text was found in the sample PDF. Upload a text-based PDF.",
             )
-        sample_curriculum_text = sample_curriculum_text[:MAX_SAMPLE_TEXT_CHARS]
+        if len(sample_curriculum_text) > MAX_SAMPLE_TEXT_CHARS:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    "The sample curriculum PDF contains too much text to analyse in one request. "
+                    "Upload a shorter reference PDF."
+                ),
+            )
 
     library_papers = [
         course

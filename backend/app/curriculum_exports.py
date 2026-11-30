@@ -151,3 +151,49 @@ def render_curriculum_pdf(
     result = document.tobytes()
     document.close()
     return result
+
+
+def render_ai_reply_docx(content: str) -> bytes:
+    document = Document()
+    document.add_heading("Curriculum AI Assistant Reply", level=0)
+    for paragraph in content.splitlines():
+        document.add_paragraph(paragraph)
+    output = BytesIO()
+    document.save(output)
+    return output.getvalue()
+
+
+def render_ai_reply_pdf(content: str) -> bytes:
+    document = pymupdf.open()
+    page_width, page_height = 595, 842
+    margin_x, margin_y = 50, 48
+    line_height = 14
+    page = document.new_page(width=page_width, height=page_height)
+    y = margin_y
+
+    def new_page() -> None:
+        nonlocal page, y
+        page = document.new_page(width=page_width, height=page_height)
+        y = margin_y
+
+    def write_line(value: str, *, is_title: bool = False) -> None:
+        nonlocal y
+        if not value:
+            y += line_height / 2
+            return
+        value = value.encode("ascii", "replace").decode("ascii")
+        font_size = 14 if is_title else 10
+        available_chars = max(30, int((page_width - 2 * margin_x) / (font_size * 0.52)))
+        for line in textwrap.wrap(value, width=available_chars, replace_whitespace=False) or [""]:
+            if y + line_height > page_height - margin_y:
+                new_page()
+            page.insert_text((margin_x, y), line, fontsize=font_size, fontname="helv")
+            y += line_height + (2 if is_title else 0)
+
+    write_line("Curriculum AI Assistant Reply", is_title=True)
+    write_line("")
+    for line in content.splitlines():
+        write_line(line)
+    result = document.tobytes()
+    document.close()
+    return result

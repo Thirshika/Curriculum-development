@@ -1,3 +1,5 @@
+import base64
+import binascii
 import re
 import uuid
 from datetime import date, datetime
@@ -863,24 +865,94 @@ class CurriculumGenerationResponse(BaseModel):
 
 class CurriculumChatMessage(BaseModel):
     role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=2000)
+    content: str = Field(max_length=8000)
+    attachments: list[str] = Field(default_factory=list, max_length=4)
+
+    @model_validator(mode="after")
+    def validate_user_message_length(self):
+        if self.role == "user" and len(self.content) > 2000:
+            raise ValueError("User messages must be no longer than 2000 characters.")
+        return self
+
+
+class CurriculumChatAttachment(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    mime_type: Literal[
+        "application/pdf",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+    ]
+    data: str = Field(min_length=1, max_length=14_000_000)
+
+    @field_validator("data")
+    @classmethod
+    def validate_attachment_data(cls, value: str) -> str:
+        try:
+            decoded = base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("Attachment data must be valid base64.") from exc
+        if not decoded or len(decoded) > 10 * 1024 * 1024:
+            raise ValueError("Each attachment must be no larger than 10 MB.")
+        return value
 
 
 class CurriculumChatRequest(BaseModel):
-    messages: list[CurriculumChatMessage] = Field(min_length=1, max_length=12)
+    messages: list[CurriculumChatMessage] = Field(min_length=1, max_length=40)
+    attachments: list[CurriculumChatAttachment] = Field(default_factory=list, max_length=4)
+    chat_id: uuid.UUID | None = None
     programme_id: uuid.UUID | None = None
 
     @model_validator(mode="after")
     def validate_chat_messages(self):
         if self.messages[-1].role != "user":
             raise ValueError("The most recent chat message must be from the user.")
-        if sum(len(message.content) for message in self.messages) > 12000:
+        if not self.messages[-1].content.strip() and not self.attachments:
+            raise ValueError("Enter a message or attach a file.")
+        if sum(len(message.content) for message in self.messages) > 160000:
             raise ValueError("The conversation is too long. Start a new chat.")
+        if sum(len(attachment.data) for attachment in self.attachments) > 28_000_000:
+            raise ValueError("The combined attachment size must be no larger than 20 MB.")
+        if any(len(name) > 255 for message in self.messages for name in message.attachments):
+            raise ValueError("Attachment names must be no longer than 255 characters.")
         return self
+
+
+class AIChatTitleUpdate(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def strip_title(cls, value: str) -> str:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("title")
+    @classmethod
+    def require_nonempty_title(cls, value: str) -> str:
+        if not value:
+            raise ValueError("Chat title cannot be empty.")
+        return value
+
+
+class CurriculumChatExportRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=8000)
 
 
 class CurriculumChatResponse(BaseModel):
     reply: str
+    chat_id: uuid.UUID
+
+
+class AIChatSummary(BaseModel):
+    id: uuid.UUID
+    title: str
+    programme_id: uuid.UUID | None
+    updated_at: datetime
+
+
+class AIChatDetail(AIChatSummary):
+    messages: list[CurriculumChatMessage]
 
 
 class CurriculumLibraryCreate(BaseModel):

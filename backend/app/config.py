@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     review_storage_dir: Path = Path("./private_uploads/reviews")
     review_max_upload_bytes: int = 25 * 1024 * 1024
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-3.6-flash"
+    gemini_model: str = "gemini-3.1-flash-lite"
 
     model_config = SettingsConfigDict(
         env_file=Path(__file__).resolve().parents[1] / ".env",

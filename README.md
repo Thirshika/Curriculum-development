@@ -18,7 +18,9 @@ Phase 1–8 implementation of the AI-Powered Curriculum Design & University Revi
 - The Course Library supports course CRUD, CSV import, and automatically imported courses from supported regulatory PDF tables. Removing a source regulation also removes courses imported from it.
 - Curriculum structures support manually entered course descriptions and credit values; they remain separate from regulatory credit-limit extraction.
 - Admins can generate and edit structured curriculum drafts using the Gemini API. Draft generation does not approve or publish a curriculum.
-- Curriculum generation sends programme details to Gemini. Configure `GEMINI_API_KEY` on the backend; `GEMINI_MODEL` defaults to `gemini-3.6-flash`. The same Gemini configuration powers the Curriculum AI Assistant. API keys must never be placed in frontend configuration.
+- Curriculum generation sends programme details to Gemini. Configure `GEMINI_API_KEY` on the backend; `GEMINI_MODEL` defaults to `gemini-3.1-flash-lite`. The same Gemini configuration powers the Curriculum AI Assistant. API keys must never be placed in frontend configuration.
+- An optional text-based sample curriculum PDF guides the generated draft's structure and presentation only; programme details and the course library determine its identity and course content. All extracted PDF text is used up to 200,000 characters; larger references are rejected rather than silently truncated.
+- The Curriculum AI Assistant supports PDF/DOCX/image uploads, persistent searchable chats with rename/delete, streamed responses with Stop, Markdown and code-copy controls, edit/resend and regenerate, and PDF/DOCX reply exports.
 - Completed generated drafts can be saved into a searchable curriculum library. Edits create immutable version snapshots and can be exported to DOCX or PDF.
 - Admins can publish a selected version to the active reviewer assigned to that programme's university, optionally with a deadline. Reviewer assignment listing and document downloads are scoped to the authenticated reviewer and university.
 - Reviewers can open their assigned version, save/submit section-level comments with priorities, upload validated PDF/DOCX corrections, request revisions, recommend approval, or reject with a reason. Decisions and review actions are recorded against the immutable assigned version.
@@ -94,7 +96,12 @@ Open `http://localhost:5173`. Vite proxies `/api` requests to the local FastAPI 
 - `PATCH /api/courses/{id}` and `DELETE /api/courses/{id}` — update or delete a course.
 - `POST /api/courses/import` — validate and import a CSV course catalogue.
 - `GET /api/courses/summary?programme_level=ug|pg` — compare used category credits with effective limits.
-- `POST /api/ai-generation/programmes/{id}` — generate a structured curriculum draft with Gemini.
+- `POST /api/ai-generation/programmes/{id}` — generate a structured curriculum draft with Gemini; accepts an optional multipart `sample_curriculum` PDF as a formatting reference.
+- `POST /api/ai-generation/chat` — chat with Gemini using text, uploaded PDF/DOCX documents, images, and optional programme context.
+- `POST /api/ai-generation/chat/stream` — stream assistant responses.
+- `GET /api/ai-generation/chats?search=...` and `GET /api/ai-generation/chats/{id}` — search/list conversations or retrieve one for the signed-in administrator.
+- `PATCH /api/ai-generation/chats/{id}` and `DELETE /api/ai-generation/chats/{id}` — rename or delete a saved conversation.
+- `POST /api/ai-generation/chat/export?format=pdf|docx` — download an assistant reply as PDF or Word.
 - `GET /api/ai-generation/programmes/{id}` — list generation history for a programme.
 - `GET /api/ai-generation/{job_id}` — retrieve a generation job and its draft.
 - `PATCH /api/ai-generation/{job_id}` — edit and save a generated draft.
