@@ -54,6 +54,8 @@ const errorMessage = (reason: unknown) => {
   return "The request could not be completed.";
 };
 const format = (value: string | null) => value === null ? "—" : `${value} cr`;
+const sumCredits = (values: number[]) =>
+  values.reduce((total, credits) => total + Math.round(credits * 100), 0) / 100;
 
 function Source({ source, onRemove }: { source: CreditTableSource | null; onRemove: (id: string) => void }) {
   if (!source?.manual) return null;
@@ -72,12 +74,18 @@ export default function CreditTablePage() {
   const [selectedCategoryKey, setSelectedCategoryKey] = useState("");
   const [fetchingCategory, setFetchingCategory] = useState(false);
   const [category, setCategory] = useState("");
+  const [semester, setSemester] = useState(1);
   const [value, setValue] = useState("");
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const supportsSemesterDistribution = level === "ug" && durationYears === 3;
+  const overrideCategories = useMemo(
+    () => Array.from(new Set(rows.flatMap((row) => row.scope_type === "category" && row.category ? [row.category] : []))),
+    [rows],
+  );
+  const availableSemesters = Array.from({ length: durationYears * 2 }, (_, index) => index + 1);
   const matchingLibraryProgrammes = useMemo(
     () => courseLibrary.filter(
       (course) =>
@@ -93,8 +101,30 @@ export default function CreditTablePage() {
       ),
     [selectedCategoryKey, selectedLibraryDetail],
   );
+  const categorySemesterCredits = useMemo(
+    () =>
+      semesterDistribution.map((distributionRow) =>
+        distributionRow.papers.map((paperCount, semesterIndex) => {
+          const categoryKey = normalizeCourseCategory(distributionRow.category);
+          const override = rows.find(
+            (row) =>
+              row.scope_type === "category" &&
+              row.semester === semesterIndex + 1 &&
+              row.category !== null &&
+              normalizeCourseCategory(row.category) === categoryKey &&
+              row.maximum_source?.manual &&
+              row.maximum !== null,
+          );
+          return (
+            paperCount * distributionRow.creditsPerPaper +
+            (override ? Number(override.maximum) : 0)
+          );
+        }),
+      ),
+    [rows],
+  );
   const semesterTotals = semesterLabels.map((_, semesterIndex) =>
-    semesterDistribution.reduce((total, row) => total + row.papers[semesterIndex] * row.creditsPerPaper, 0),
+    sumCredits(categorySemesterCredits.map((credits) => credits[semesterIndex])),
   );
   const semesterLtpTotals = semesterLabels.map((_, semesterIndex) =>
     semesterDistribution.reduce<[number, number, number]>(
@@ -106,18 +136,23 @@ export default function CreditTablePage() {
       [0, 0, 0],
       ),
   );
-  const totalDistributionCredits = semesterTotals.reduce((total, credits) => total + credits, 0);
+  const totalDistributionCredits = sumCredits(semesterTotals);
 
   const loadTable = useCallback(async () => {
     setLoading(true);
     try {
-      const { data } = await api.get<{ rows: CreditTableRow[] }>("/credit-table", { params: { programme_level: level, duration_years: durationYears } });
+      const { data } = await api.get<{ rows: CreditTableRow[] }>("/credit-table", { params: { programme_level: level, duration_years: durationYears, table_view: tableView } });
       setRows(data.rows);
-      setCategory((current) => data.rows.some((row) => row.category === current) ? current : data.rows[0]?.category ?? "");
+      const categories = Array.from(new Set(data.rows.flatMap((row) => row.scope_type === "category" && row.category ? [row.category] : [])));
+      setCategory((current) => categories.includes(current) ? current : categories[0] ?? "");
       setError("");
     } catch (reason) { setError(errorMessage(reason)); }
     finally { setLoading(false); }
-  }, [durationYears, level]);
+  }, [durationYears, level, tableView]);
+
+  useEffect(() => {
+    setSemester((current) => Math.min(current, durationYears * 2));
+  }, [durationYears]);
 
   useEffect(() => {
     let active = true;
@@ -188,12 +223,18 @@ export default function CreditTablePage() {
     try {
       await api.put("/credit-table/overrides", {
         programme_level: level,
+        table_view: tableView,
         scope_type: "category",
         category: category.trim(),
+        semester,
         limit_type: "maximum",
         value: Number(value),
       });
-      setNotice("Manual override saved. It will take precedence over regulatory limits.");
+      setNotice(
+        tableView === "distribution"
+          ? `Added ${value} credits to ${category} in Semester ${semester}.`
+          : `Manual maximum saved for ${category} in Semester ${semester}.`,
+      );
       setValue("");
       await loadTable();
     } catch (reason) { setError(errorMessage(reason)); }
@@ -224,7 +265,7 @@ export default function CreditTablePage() {
     setNotice("");
     try {
       await api.delete(`/credit-table/overrides/${id}`);
-      setNotice("Manual maximum removed.");
+      setNotice(tableView === "distribution" ? "Added credits reverted." : "Manual maximum removed.");
       await loadTable();
     } catch (reason) { setError(errorMessage(reason)); }
     finally { setBusy(false); }
@@ -271,10 +312,9 @@ export default function CreditTablePage() {
               </tr>
             </thead>
             <tbody>
-              {semesterDistribution.map((row) => {
-                const totalCredits =
-                  row.papers.reduce((total, paperCount) => total + paperCount, 0) *
-                  row.creditsPerPaper;
+              {semesterDistribution.map((row, rowIndex) => {
+                const rowSemesterCredits = categorySemesterCredits[rowIndex];
+                const totalCredits = sumCredits(rowSemesterCredits);
                 return (
                   <tr key={row.category}>
                     <th scope="row" className="border border-slate-200 px-4 py-3 font-semibold text-slate-800">
@@ -288,9 +328,19 @@ export default function CreditTablePage() {
                         {row.category}
                       </button>
                     </th>
-                    {row.papers.flatMap((paperCount, index) =>
-                      [
-                        paperCount * row.creditsPerPaper,
+                    {row.papers.flatMap((paperCount, index) => {
+                      const categoryKey = normalizeCourseCategory(row.category);
+                      const override = rows.find(
+                        (item) =>
+                          item.scope_type === "category" &&
+                          item.semester === index + 1 &&
+                          item.category !== null &&
+                          normalizeCourseCategory(item.category) === categoryKey &&
+                          item.maximum_source?.manual,
+                      );
+                      const overrideId = override?.maximum_source?.override_id;
+                      return [
+                        rowSemesterCredits[index],
                         ...row.ltpPerPaper.map((hours) => hours * paperCount),
                       ].map((value, valueIndex) => (
                         <td
@@ -298,9 +348,20 @@ export default function CreditTablePage() {
                           className="border border-slate-200 px-3 py-3"
                         >
                           {value}
+                          {valueIndex === 0 && overrideId && (
+                            <button
+                              type="button"
+                              aria-label={`Revert added credits for ${row.category}, Semester ${index + 1}`}
+                              title="Revert added credits"
+                              className="ml-1 inline-flex text-rose-600 hover:text-rose-800"
+                              onClick={() => void deleteOverride(overrideId)}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
                         </td>
-                      )),
-                    )}
+                      ));
+                    })}
                     <td className="border border-slate-200 px-4 py-3">{totalCredits}</td>
                   </tr>
                 );
@@ -376,16 +437,17 @@ export default function CreditTablePage() {
             </tbody>
           </table>
         </div>
-      ) : <div className="overflow-x-auto"><table className="w-full min-w-[620px] text-left text-sm"><thead className="bg-slate-50 text-xs uppercase tracking-wide text-slate-500"><tr><th className="px-5 py-3">Broad category of course</th><th className="px-4 py-3">Minimum credit</th><th className="px-4 py-3">Maximum credit</th></tr></thead><tbody className="divide-y divide-slate-100">{rows.map((row) => <tr key={row.scope_type === "total" ? "total" : row.category}><td className="px-5 py-4 font-semibold text-slate-800">{row.scope_type === "total" ? "Total" : row.category ? broadCategoryLabels[row.category] ?? row.category : ""}</td><td className="px-4 py-4">{row.credit_value === "—" ? "—" : row.credit_value ? `${row.credit_value} cr` : "—"}</td><td className="px-4 py-4">{row.scope_type === "total" ? "—" : <><div>{format(row.maximum)}</div><div className="mt-1"><Source source={row.maximum_source} onRemove={(id) => void deleteOverride(id)} /></div></>}</td></tr>)}
-        {!rows.length && <tr><td colSpan={3} className="px-5 py-12 text-center text-sm text-slate-500">{loading ? "Loading credit limits…" : "No broad course-category credit table is available for this level."}</td></tr>}</tbody></table></div>}
+      ) : <div className="overflow-x-auto"><table className="w-full min-w-[760px] text-left text-sm"><thead className="bg-slate-50 text-xs uppercase tracking-wide text-slate-500"><tr><th className="px-5 py-3">Broad category of course</th><th className="px-4 py-3">Semester</th><th className="px-4 py-3">Minimum credit</th><th className="px-4 py-3">Maximum credit</th></tr></thead><tbody className="divide-y divide-slate-100">{rows.map((row) => <tr key={`${row.scope_type}:${row.category ?? "total"}:${row.semester ?? "all"}`}><td className="px-5 py-4 font-semibold text-slate-800">{row.scope_type === "total" ? "Total" : row.category ? broadCategoryLabels[row.category] ?? row.category : ""}</td><td className="px-4 py-4">{row.scope_type === "total" ? "—" : row.semester === null ? "All semesters" : `Semester ${row.semester}`}</td><td className="px-4 py-4">{row.credit_value === "—" ? "—" : row.credit_value ? `${row.credit_value} cr` : "—"}</td><td className="px-4 py-4">{row.scope_type === "total" ? "—" : <><div>{format(row.maximum)}</div><div className="mt-1"><Source source={row.maximum_source} onRemove={(id) => void deleteOverride(id)} /></div></>}</td></tr>)}
+        {!rows.length && <tr><td colSpan={4} className="px-5 py-12 text-center text-sm text-slate-500">{loading ? "Loading credit limits…" : "No broad course-category credit table is available for this level."}</td></tr>}</tbody></table></div>}
     </section>
     <section className="mt-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-card">
       <h2 className="flex items-center gap-2 font-bold text-ink"><SlidersHorizontal size={17} />Add or update a manual override</h2>
-      <form onSubmit={(event) => void saveOverride(event)} className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <label className="text-xs font-semibold text-slate-600">Broad category of course<select required value={category} onChange={(event) => setCategory(event.target.value)} className="form-input mt-1" disabled={!rows.length}>{rows.map((row) => <option key={row.category} value={row.category ?? ""}>{row.category ? broadCategoryLabels[row.category] ?? row.category : ""}</option>)}</select></label>
-        <label className="text-xs font-semibold text-slate-600">Limit type<select value="maximum" className="form-input mt-1" disabled><option value="maximum">Maximum</option></select></label>
-        <label className="text-xs font-semibold text-slate-600">Credits<input required type="number" min="0" max="100000" step="0.01" value={value} onChange={(event) => setValue(event.target.value)} className="form-input mt-1" /></label>
-        <button disabled={busy || !rows.length || !category} className="self-end rounded-xl bg-navy px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy ? "Saving…" : "Save override"}</button>
+      <form onSubmit={(event) => void saveOverride(event)} className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <label className="text-xs font-semibold text-slate-600">Broad category of course<select required value={category} onChange={(event) => setCategory(event.target.value)} className="form-input mt-1" disabled={!overrideCategories.length}>{overrideCategories.map((rowCategory) => <option key={rowCategory} value={rowCategory}>{broadCategoryLabels[rowCategory] ?? rowCategory}</option>)}</select></label>
+        <label className="text-xs font-semibold text-slate-600">Semester<select required value={semester} onChange={(event) => setSemester(Number(event.target.value))} className="form-input mt-1">{availableSemesters.map((semesterNumber) => <option key={semesterNumber} value={semesterNumber}>Semester {semesterNumber}</option>)}</select></label>
+        <label className="text-xs font-semibold text-slate-600">{tableView === "distribution" ? "Adjustment" : "Limit type"}<select value="maximum" className="form-input mt-1" disabled><option value="maximum">{tableView === "distribution" ? "Add to existing" : "Maximum"}</option></select></label>
+        <label className="text-xs font-semibold text-slate-600">{tableView === "distribution" ? "Additional credits" : "Credits"}<input required type="number" min="0" max="100000" step="0.01" value={value} onChange={(event) => setValue(event.target.value)} className="form-input mt-1" /></label>
+        <button disabled={busy || !overrideCategories.length || !category} className="self-end rounded-xl bg-navy px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy ? "Saving…" : "Save override"}</button>
       </form>
     </section>
   </PortalLayout>;

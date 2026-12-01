@@ -1,3 +1,4 @@
+import hashlib
 import re
 import uuid
 
@@ -52,6 +53,11 @@ def _source(
         manual=manual,
         override_id=override_id,
     )
+
+
+def _distribution_override_key(category: str, semester: int) -> str:
+    category_hash = hashlib.sha256(category.casefold().encode("utf-8")).hexdigest()
+    return f"distribution:{semester}:{category_hash}"
 
 
 def get_credit_table(db: DbSession, programme_level: str) -> CreditTableResponse:
@@ -141,7 +147,8 @@ def get_credit_table(db: DbSession, programme_level: str) -> CreditTableResponse
             row[f"{value_field}_source"] = _source(rule)
 
     overrides = db.query(CreditTableOverride).filter(
-        CreditTableOverride.programme_level == programme_level
+        CreditTableOverride.programme_level == programme_level,
+        ~CreditTableOverride.scope_key.startswith("distribution:"),
     ).all()
     for override in overrides:
         key = (override.scope_type, override.scope_key)
@@ -203,6 +210,7 @@ def _degree_credit_table(
     db: DbSession,
     programme_level: str,
     duration_years: int,
+    table_view: str = "limits",
 ) -> CreditTableResponse:
     rules = (
         db.query(RegulatoryRule)
@@ -258,14 +266,19 @@ def _degree_credit_table(
         ):
             group[rule.rule_type or ""] = rule
 
-    overrides = {
-        override.scope_key: override
-        for override in db.query(CreditTableOverride).filter(
-            CreditTableOverride.programme_level == programme_level,
-            CreditTableOverride.scope_type == "category",
-            CreditTableOverride.limit_type == "maximum",
-        )
-    }
+    overrides_by_category: dict[str, list[CreditTableOverride]] = {}
+    override_query = db.query(CreditTableOverride).filter(
+        CreditTableOverride.programme_level == programme_level,
+        CreditTableOverride.scope_type == "category",
+        CreditTableOverride.limit_type == "maximum",
+    )
+    if table_view == "distribution":
+        override_query = override_query.filter(CreditTableOverride.scope_key.startswith("distribution:"))
+    else:
+        override_query = override_query.filter(~CreditTableOverride.scope_key.startswith("distribution:"))
+    for override in override_query:
+        if override.category:
+            overrides_by_category.setdefault(override.category.casefold(), []).append(override)
     rows = []
     for key, category in categories.items():
         group = grouped_rules[key]
@@ -280,23 +293,27 @@ def _degree_credit_table(
         credit_value = match.group(1).strip() if match else None
         if credit_value == "-":
             credit_value = "—"
-        manual_maximum = overrides.get(f"category:{key}")
-        rows.append(
-            CreditTableRow(
-                scope_type="category",
-                category=category,
-                semester=None,
-                programme_level=programme_level,
-                programme_duration_years=duration_years,
-                credit_value=credit_value,
-                minimum=minimum_rule.value,
-                maximum=manual_maximum.value if manual_maximum else None,
-                total=None,
-                minimum_source=_source(minimum_rule),
-                maximum_source=_source(manual=True, override_id=manual_maximum.id) if manual_maximum else None,
-                total_source=None,
+        category_overrides = sorted(
+            overrides_by_category.get(key, []),
+            key=lambda override: override.semester or 0,
+        ) or [None]
+        for manual_maximum in category_overrides:
+            rows.append(
+                CreditTableRow(
+                    scope_type="category",
+                    category=category,
+                    semester=manual_maximum.semester if manual_maximum else None,
+                    programme_level=programme_level,
+                    programme_duration_years=duration_years,
+                    credit_value=credit_value,
+                    minimum=minimum_rule.value,
+                    maximum=manual_maximum.value if manual_maximum else None,
+                    total=None,
+                    minimum_source=_source(minimum_rule),
+                    maximum_source=_source(manual=True, override_id=manual_maximum.id) if manual_maximum else None,
+                    total_source=None,
+                )
             )
-        )
     if total_rule is not None:
         total_match = re.search(
             r"total minimum credit requirement:\s*(.*?)\s+credits\.",
@@ -320,7 +337,7 @@ def _degree_credit_table(
                 total_source=None,
             )
         )
-    rows.sort(key=lambda row: (row.scope_type == "total", (row.category or "").casefold()))
+    rows.sort(key=lambda row: (row.scope_type == "total", (row.category or "").casefold(), row.semester or 0))
     return CreditTableResponse(programme_level=programme_level, rows=rows)
 
 
@@ -340,9 +357,15 @@ def list_credit_table(
     _admin: User = AdminUser,
     programme_level: str = Query(default="ug", pattern="^(ug|pg)$"),
     duration_years: int | None = Query(default=None, ge=3, le=4),
+    table_view: str = Query(default="limits", pattern="^(limits|distribution)$"),
 ) -> CreditTableResponse:
+    if table_view == "distribution" and (programme_level != "ug" or duration_years != 3):
+        raise HTTPException(
+            status_code=422,
+            detail="Semester distribution overrides are only available for 3-year UG programmes.",
+        )
     if duration_years is not None:
-        return _degree_credit_table(db, programme_level, duration_years)
+        return _degree_credit_table(db, programme_level, duration_years, table_view)
     broad_categories = _broad_category_names(db, programme_level)
     table = get_credit_table(db, programme_level)
     return table.model_copy(
@@ -382,10 +405,20 @@ def set_credit_table_override(
             status_code=422,
             detail="Select a broad course category from an uploaded credit requirement table.",
         )
+    if payload.table_view == "distribution" and (
+        payload.programme_level != "ug" or payload.semester is None
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Semester distribution overrides require a UG semester.",
+        )
 
-    scope_key = (
-        f"category:{payload.category.casefold()}"
-    )
+    if payload.table_view == "distribution":
+        scope_key = _distribution_override_key(payload.category, payload.semester)
+    else:
+        scope_key = f"category:{payload.category.casefold()}"
+    if payload.table_view == "limits" and payload.semester is not None:
+        scope_key += f":semester:{payload.semester}"
     override = db.query(CreditTableOverride).filter(
         CreditTableOverride.programme_level == payload.programme_level,
         CreditTableOverride.scope_key == scope_key,
@@ -405,9 +438,16 @@ def set_credit_table_override(
         db.add(override)
     else:
         override.value = payload.value
+        override.semester = payload.semester
         override.updated_by = admin.id
     db.commit()
-    return list_credit_table(db, admin, payload.programme_level, None)
+    return list_credit_table(
+        db,
+        admin,
+        payload.programme_level,
+        3 if payload.table_view == "distribution" else None,
+        payload.table_view,
+    )
 
 
 @router.delete("/overrides/{override_id}", response_model=CreditTableResponse)
@@ -420,6 +460,13 @@ def delete_credit_table_override(
     if override is None:
         raise HTTPException(status_code=404, detail="Credit table override not found")
     programme_level = override.programme_level
+    table_view = "distribution" if override.scope_key.startswith("distribution:") else "limits"
     db.delete(override)
     db.commit()
-    return list_credit_table(db, _admin, programme_level, None)
+    return list_credit_table(
+        db,
+        _admin,
+        programme_level,
+        3 if table_view == "distribution" else None,
+        table_view,
+    )

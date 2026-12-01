@@ -1151,6 +1151,33 @@ def test_ai_chat_reply_downloads_as_pdf_and_docx(client):
             )
 
 
+def test_ai_chat_pdf_formats_long_markdown_replies(client):
+    headers = admin_headers(client)
+    content = (
+        "# Bachelor of Business Administration\n\n"
+        "## Programme overview\n\n"
+        "- Six semesters\n"
+        "- 120 total credits\n\n"
+        + ("The programme prepares graduates for aviation and logistics careers.\n\n" * 40)
+    )
+    response = client.post(
+        "/api/ai-generation/chat/export?format=pdf",
+        headers=headers,
+        json={"content": content},
+    )
+    assert response.status_code == 200
+    with pymupdf.open(stream=response.content, filetype="pdf") as exported_pdf:
+        assert exported_pdf.page_count > 1
+        all_text = " ".join(
+            " ".join(page.get_text().split()) for page in exported_pdf
+        )
+        assert "Bachelor of Business Administration" in all_text
+        assert "Programme overview" in all_text
+        assert "Six semesters" in all_text
+        assert "Page 2 of" in all_text
+        assert "##" not in all_text
+
+
 def test_curriculum_chat_uses_gemini_backend_configuration(client, monkeypatch):
     headers = admin_headers(client)
     monkeypatch.setattr("app.config.settings.gemini_api_key", "test-gemini-api-key")
@@ -1206,36 +1233,64 @@ def test_curriculum_chat_uses_gemini_backend_configuration(client, monkeypatch):
     assert response.json()["chat_id"]
 
 
-def test_curriculum_generation_uses_gemini_structured_output(monkeypatch):
+def test_curriculum_generation_processes_every_semester_and_splits_truncated_batches(monkeypatch):
+    import json as json_module
+
     from app.curriculum_generation import generate_curriculum_with_gemini
 
     monkeypatch.setattr("app.config.settings.gemini_api_key", "test-gemini-api-key")
-    curriculum = {
-        "programme_overview": "A concise overview of the programme for this generated test curriculum.",
-        "programme_educational_objectives": ["Prepare learners for advanced academic study."],
-        "programme_outcomes": [{"code": "PO1", "statement": "Apply foundational academic knowledge."}],
-        "programme_specific_outcomes": [{"code": "PSO1", "statement": "Apply subject-specific learning methods."}],
-        "semesters": [{
-            "semester_number": 1,
-            "title": "Foundation semester",
-            "courses": [{
-                "course_code": "TEST101",
-                "title": "Foundations",
-                "category": "Core",
-                "credits": 3,
-                "description": "A foundational course for this structured output test.",
-                "learning_objectives": ["Understand foundational concepts."],
-                "course_outcomes": [{"code": "CO1", "statement": "Explain foundational academic concepts."}],
-                "units": [{"unit_number": 1, "title": "Core concepts", "topics": ["Foundations"]}],
-                "teaching_methods": ["Seminar"],
-                "assessment_methods": ["Assignment"],
-                "learning_resources": ["Course text"],
-            }],
-        }],
-        "co_po_mapping": [{"course_code": "TEST101", "course_outcome_code": "CO1", "programme_outcome_codes": ["PO1"]}],
-        "co_pso_mapping": [{"course_code": "TEST101", "course_outcome_code": "CO1", "programme_outcome_codes": ["PSO1"]}],
-    }
-    curriculum_json = json.dumps(curriculum)
+    course_library = [
+        {
+            "course_code": "TEST101",
+            "title": "Foundations",
+            "category": "Core",
+            "semester": 1,
+            "credits": "3",
+            "lecture_hours": "3",
+            "tutorial_hours": "1",
+            "practical_hours": "0",
+            "description": "An existing Course Library description.",
+            "objectives": ["Use the stored course objective."],
+            "prerequisites": [],
+            "learning_resources": [],
+        },
+        {
+            "course_code": "TEST102",
+            "title": "Academic Writing",
+            "category": "Core",
+            "semester": 1,
+            "credits": "2",
+            "lecture_hours": "0",
+            "tutorial_hours": "0",
+            "practical_hours": "2",
+            "description": "",
+            "objectives": [],
+            "prerequisites": [],
+            "learning_resources": [],
+        },
+        {
+            "course_code": "TEST201",
+            "title": "Research Methods",
+            "category": "Major",
+            "semester": 2,
+            "credits": "4",
+            "lecture_hours": "2",
+            "tutorial_hours": "1",
+            "practical_hours": "1",
+            "description": "",
+            "objectives": [],
+            "prerequisites": [],
+            "learning_resources": [],
+        },
+    ]
+
+    def candidate_response(payload, finish_reason="STOP"):
+        return {
+            "candidates": [{
+                "content": {"parts": [{"text": json_module.dumps(payload)}]},
+                "finishReason": finish_reason,
+            }]
+        }
 
     class FakeResponse:
         def __init__(self, body):
@@ -1249,9 +1304,10 @@ def test_curriculum_generation_uses_gemini_structured_output(monkeypatch):
 
     class FakeAsyncClient:
         request_budgets = []
+        truncated_group = False
 
         def __init__(self, timeout):
-            assert timeout == 90
+            assert timeout == 300
 
         async def __aenter__(self):
             return self
@@ -1260,56 +1316,127 @@ def test_curriculum_generation_uses_gemini_structured_output(monkeypatch):
             return None
 
         async def post(self, url, *, headers, json):
-            assert url.endswith("/models/gemini-3.6-flash:generateContent")
+            assert url.endswith("/models/gemini-3.1-flash-lite:generateContent")
             assert headers == {"x-goog-api-key": "test-gemini-api-key"}
             assert json["generationConfig"]["responseMimeType"] == "application/json"
             assert "responseJsonSchema" not in json["generationConfig"]
-            system_prompt = json["systemInstruction"]["parts"][0]["text"].lower()
-            assert '"programme_overview"' in system_prompt
-            assert "exact programme requested" in system_prompt
-            assert "include exactly its courses" in system_prompt
-            assert "never copy its subjects" in system_prompt
-            assert "do not invent course codes" in system_prompt
-            assert (
-                "Reference PDF format section: Semester-wise table with Course Code, L-T-P, and Credits. "
-                "Sample-only course: Do not include SAMPLE999."
-                in json["contents"][0]["parts"][0]["text"]
-            )
             budget = json["generationConfig"]["maxOutputTokens"]
             self.request_budgets.append(budget)
-            if len(self.request_budgets) == 1:
-                return FakeResponse({
-                    "candidates": [{
-                        "content": {"parts": [{"text": "{"}]},
-                        "finishReason": "MAX_TOKENS",
-                    }]
-                })
-            return FakeResponse({
-                "candidates": [{
-                    "content": {"parts": [{"text": curriculum_json}]},
-                    "finishReason": "STOP",
-                }]
-            })
+            user_prompt = json_module.loads(json["contents"][0]["parts"][0]["text"])
+            system_prompt = json["systemInstruction"]["parts"][0]["text"]
+            if "Analyse this part" in system_prompt:
+                assert "Reference PDF format" in user_prompt["sample_text"]
+                return FakeResponse(candidate_response({
+                    "document_title": "Reference curriculum",
+                    "section_order": ["Programme outcomes", "Semester-wise curriculum"],
+                    "semester_table_columns": ["Course Code", "L-T-P", "Credits"],
+                    "syllabus_sections": ["Objectives", "Unit-wise contents", "References"],
+                    "formatting_requirements": ["Use numbered units."],
+                }))
+            if "Create the programme overview" in system_prompt:
+                assert user_prompt["programme"]["programme_name"] == "Test programme"
+                assert len(user_prompt["course_library_index"]) == 3
+                assert user_prompt["sample_structure"]["semester_table_columns"] == [
+                    "Course Code", "L-T-P", "Credits",
+                ]
+                return FakeResponse(candidate_response({
+                    "programme_overview": "A complete two-semester programme for the structured generation test.",
+                    "programme_educational_objectives": ["Prepare learners for advanced academic study."],
+                    "programme_outcomes": [{"code": "PO1", "statement": "Apply foundational academic knowledge."}],
+                    "programme_specific_outcomes": [{"code": "PSO1", "statement": "Apply subject-specific methods."}],
+                    "semesters": [
+                        {"semester_number": 1, "title": "Foundations"},
+                        {"semester_number": 2, "title": "Applied study"},
+                    ],
+                }))
+            if "Generate detailed, editable syllabus drafts" in system_prompt:
+                batch = user_prompt["authoritative_courses"]
+                if len(batch) > 1 and not self.truncated_group:
+                    self.truncated_group = True
+                    return FakeResponse({
+                        "candidates": [{
+                            "content": {"parts": [{"text": "{"}]},
+                            "finishReason": "MAX_TOKENS",
+                        }]
+                    })
+                return FakeResponse(candidate_response({
+                    "courses": [{
+                        "course_code": course["course_code"],
+                        "title": course["title"],
+                        "category": course["category"],
+                        "credits": course["credits"],
+                        "description": f"Draft syllabus description for {course['course_code']}.",
+                        "learning_objectives": ["Develop the proposed course skills."],
+                        "course_outcomes": [{
+                            "code": "CO1",
+                            "statement": "Explain and apply the core course concepts.",
+                        }],
+                        "units": [{
+                            "unit_number": 1,
+                            "title": "Core concepts",
+                            "topics": ["Definitions", "Applications"],
+                        }],
+                        "teaching_methods": ["Seminar"],
+                        "assessment_methods": ["Assignment"],
+                        "learning_resources": ["Unverified generated reference"],
+                    } for course in batch],
+                }))
+            if "Map every supplied course outcome" in system_prompt:
+                outcomes = user_prompt["course_outcomes"]
+                return FakeResponse(candidate_response({
+                    "co_po_mapping": [{
+                        "course_code": item["course_code"],
+                        "course_outcome_code": item["outcome"]["code"],
+                        "programme_outcome_codes": ["PO1"],
+                    } for item in outcomes],
+                    "co_pso_mapping": [{
+                        "course_code": item["course_code"],
+                        "course_outcome_code": item["outcome"]["code"],
+                        "programme_outcome_codes": ["PSO1"],
+                    } for item in outcomes],
+                }))
+            raise AssertionError(f"Unexpected Gemini prompt: {system_prompt[:100]}")
 
     monkeypatch.setattr("app.curriculum_generation.httpx.AsyncClient", FakeAsyncClient)
+    progress_events = []
     result = asyncio.run(
         generate_curriculum_with_gemini(
-            model="gemini-3.6-flash",
-            programme={"programme_name": "Test"},
-            course_library=[{"course_code": f"TEST{number}"} for number in range(20)],
+            model="gemini-3.1-flash-lite",
+            programme={"programme_name": "Test programme", "semester_count": 2},
+            course_library=course_library,
             credit_table=None,
-            sample_curriculum=(
-                "Reference PDF format section: Semester-wise table with Course Code, L-T-P, and Credits. "
-                "Sample-only course: Do not include SAMPLE999."
-            ),
+            sample_curriculum="[Page 1]\nReference PDF format with semester tables.",
+            on_progress=progress_events.append,
         )
     )
 
-    assert result.semesters[0].courses[0].course_code == "TEST101"
-    assert FakeAsyncClient.request_budgets == [15_500, 60_000]
+    assert [semester.semester_number for semester in result.semesters] == [1, 2]
+    assert [[course.course_code for course in semester.courses] for semester in result.semesters] == [
+        ["TEST101", "TEST102"],
+        ["TEST201"],
+    ]
+    first_course = result.semesters[0].courses[0]
+    assert first_course.description == "An existing Course Library description."
+    assert first_course.learning_objectives == ["Use the stored course objective."]
+    assert (
+        first_course.learning_resources
+        == ["No textbooks or references are recorded in the existing Course Library; add verified references before approval."]
+    )
+    assert (
+        first_course.lecture_hours,
+        first_course.tutorial_hours,
+        first_course.practical_hours,
+    ) == (Decimal("3"), Decimal("1"), Decimal("0"))
+    saved_semester_progress = [
+        event for event in progress_events
+        if event["message"].endswith("saved.")
+    ]
+    assert [len(event["partial_curriculum"]["semesters"]) for event in saved_semester_progress] == [1, 2]
+    assert max(FakeAsyncClient.request_budgets) == 60_000
+    assert all(0 < budget <= 60_000 for budget in FakeAsyncClient.request_budgets)
 
 
-def test_curriculum_generation_reports_invalid_output_fields(monkeypatch):
+def test_curriculum_generation_rejects_incomplete_structured_output(monkeypatch):
     from fastapi import HTTPException
 
     from app.curriculum_generation import generate_curriculum_with_gemini
@@ -1328,7 +1455,7 @@ def test_curriculum_generation_reports_invalid_output_fields(monkeypatch):
 
     class FakeAsyncClient:
         def __init__(self, timeout):
-            assert timeout == 90
+            assert timeout == 300
 
         async def __aenter__(self):
             return self
@@ -1344,15 +1471,24 @@ def test_curriculum_generation_reports_invalid_output_fields(monkeypatch):
     with pytest.raises(HTTPException) as error:
         asyncio.run(
             generate_curriculum_with_gemini(
-                model="gemini-test-model",
-                programme={"programme_name": "Test"},
-                course_library=[],
+                model="gemini-3.1-flash-lite",
+                programme={"programme_name": "Test programme", "semester_count": 1},
+                course_library=[{
+                    "course_code": "TEST101",
+                    "title": "Foundations",
+                    "category": "Core",
+                    "semester": 1,
+                    "credits": "3",
+                    "lecture_hours": "3",
+                    "tutorial_hours": "0",
+                    "practical_hours": "0",
+                }],
                 credit_table=None,
             )
         )
 
     assert error.value.status_code == 502
-    assert "programme_overview" in error.value.detail
+    assert "did not complete the programme framework" in error.value.detail
 
 
 def test_curriculum_chat_receives_selected_programme_context(client, monkeypatch):
@@ -1953,6 +2089,111 @@ def test_credit_extraction_reads_minimum_requirement_tables_and_continuation_pag
     )
     assert major_limit["maximum"] == "85.00"
     assert major_limit["maximum_source"]["manual"] is True
+    semester_overridden = client.put(
+        "/api/credit-table/overrides",
+        headers=headers,
+        json={
+            "programme_level": "ug",
+            "scope_type": "category",
+            "category": "Major",
+            "semester": 2,
+            "limit_type": "maximum",
+            "value": "35",
+        },
+    )
+    assert semester_overridden.status_code == 200, semester_overridden.text
+    semester_major_limit = next(
+        row
+        for row in client.get(
+            "/api/credit-table",
+            headers=headers,
+            params={"programme_level": "ug", "duration_years": 3},
+        ).json()["rows"]
+        if row["category"] == "Major" and row["semester"] == 2
+    )
+    assert semester_major_limit["maximum"] == "35.00"
+    assert semester_major_limit["maximum_source"]["manual"] is True
+    distribution_override = client.put(
+        "/api/credit-table/overrides",
+        headers=headers,
+        json={
+            "programme_level": "ug",
+            "table_view": "distribution",
+            "scope_type": "category",
+            "category": "Major",
+            "semester": 2,
+            "limit_type": "maximum",
+            "value": "40",
+        },
+    )
+    assert distribution_override.status_code == 200, distribution_override.text
+    distribution_major = next(
+        row
+        for row in client.get(
+            "/api/credit-table",
+            headers=headers,
+            params={
+                "programme_level": "ug",
+                "duration_years": 3,
+                "table_view": "distribution",
+            },
+        ).json()["rows"]
+        if row["category"] == "Major" and row["semester"] == 2
+    )
+    assert distribution_major["maximum"] == "40.00"
+    assert semester_major_limit["maximum"] == "35.00"
+
+    updated_limit_override = client.put(
+        "/api/credit-table/overrides",
+        headers=headers,
+        json={
+            "programme_level": "ug",
+            "scope_type": "category",
+            "category": "Major",
+            "semester": 2,
+            "limit_type": "maximum",
+            "value": "36",
+        },
+    )
+    assert updated_limit_override.status_code == 200, updated_limit_override.text
+    limit_rows = client.get(
+        "/api/credit-table",
+        headers=headers,
+        params={"programme_level": "ug", "duration_years": 3},
+    ).json()["rows"]
+    assert next(
+        row for row in limit_rows
+        if row["category"] == "Major" and row["semester"] == 2
+    )["maximum"] == "36.00"
+    distribution_rows = client.get(
+        "/api/credit-table",
+        headers=headers,
+        params={
+            "programme_level": "ug",
+            "duration_years": 3,
+            "table_view": "distribution",
+        },
+    ).json()["rows"]
+    distribution_major = next(
+        row for row in distribution_rows
+        if row["category"] == "Major" and row["semester"] == 2
+    )
+    assert distribution_major["maximum"] == "40.00"
+    reverted_distribution = client.delete(
+        f"/api/credit-table/overrides/{distribution_major['maximum_source']['override_id']}",
+        headers=headers,
+    )
+    assert reverted_distribution.status_code == 200, reverted_distribution.text
+    restored_distribution_major = next(
+        row
+        for row in reverted_distribution.json()["rows"]
+        if row["category"] == "Major"
+    )
+    assert restored_distribution_major["maximum"] is None
+    client.delete(
+        f"/api/credit-table/overrides/{semester_major_limit['maximum_source']['override_id']}",
+        headers=headers,
+    )
     restored = client.delete(
         f"/api/credit-table/overrides/{major_limit['maximum_source']['override_id']}",
         headers=headers,
@@ -2040,6 +2281,9 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
                 "title": "Foundations",
                 "category": "Core",
                 "credits": 120,
+                "lecture_hours": 3,
+                "tutorial_hours": 0,
+                "practical_hours": 0,
                 "description": "A substantive foundation course for this sample programme.",
                 "learning_objectives": ["Understand key academic foundations."],
                 "course_outcomes": [{"code": "CO1", "statement": "Explain foundational academic concepts."}],
@@ -2060,10 +2304,24 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
         course_library,
         credit_table,
         sample_curriculum=None,
+        on_progress=None,
     ):
         assert model == "gemini-3.1-flash-lite"
         assert [course["course_code"] for course in course_library] == ["LIB101"]
-        assert sample_curriculum == sample_curriculum_text
+        assert sample_curriculum.endswith(sample_curriculum_text)
+        assert "[Page 1]" in sample_curriculum
+        if on_progress:
+            on_progress({
+                "stage": "generating_semesters",
+                "completed_semesters": 1,
+                "total_semesters": 1,
+                "current_semester": None,
+                "message": "Semester 1 of 1 saved.",
+                "partial_curriculum": {
+                    **generated_payload,
+                    "semesters": generated_payload["semesters"],
+                },
+            })
         return GeneratedCurriculumContent.model_validate(generated_payload)
 
     monkeypatch.setattr("app.config.settings.gemini_api_key", "test-api-key")
@@ -2077,6 +2335,28 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
     generation_job = generation.json()
     assert "regulatory_references" not in generation_job
     assert "validation_status" not in generation_job
+    completed_generation = client.get(
+        f"/api/ai-generation/{generation_job['id']}",
+        headers=headers,
+    )
+    assert completed_generation.status_code == 200, completed_generation.text
+    assert completed_generation.json()["status"] == "completed"
+    assert completed_generation.json()["progress"] is None
+
+    direct_pdf = client.get(
+        f"/api/ai-generation/{generation_job['id']}/export",
+        headers=headers,
+        params={"format": "pdf"},
+    )
+    direct_docx = client.get(
+        f"/api/ai-generation/{generation_job['id']}/export",
+        headers=headers,
+        params={"format": "docx"},
+    )
+    assert direct_pdf.status_code == 200, direct_pdf.text
+    assert direct_pdf.content.startswith(b"%PDF-")
+    assert direct_docx.status_code == 200, direct_docx.text
+    assert direct_docx.content.startswith(b"PK")
 
     created = client.post(
         "/api/curricula",

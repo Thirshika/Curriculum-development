@@ -576,6 +576,7 @@ class CreditTableResponse(BaseModel):
 
 class CreditTableOverrideCreate(BaseModel):
     programme_level: str = Field(pattern=r"^(ug|pg)$")
+    table_view: Literal["limits", "distribution"] = "limits"
     scope_type: str = Field(pattern=r"^(category|semester|total)$")
     category: str | None = Field(default=None, min_length=2, max_length=100)
     semester: int | None = Field(default=None, ge=1, le=24)
@@ -592,6 +593,8 @@ class CreditTableOverrideCreate(BaseModel):
             raise ValueError("Programme total limits must be minimum or maximum.")
         if self.scope_type == "category" and self.limit_type == "total":
             raise ValueError("Category limits must be minimum or maximum.")
+        if self.table_view == "distribution" and (self.programme_level != "ug" or self.semester is None):
+            raise ValueError("Semester distribution overrides require a UG semester.")
         return self
 
 
@@ -811,7 +814,10 @@ class CurriculumCourse(StructuredSchema):
     title: str = Field(min_length=2, max_length=200)
     category: str = Field(min_length=2, max_length=100)
     credits: Decimal = Field(gt=0, le=Decimal("1000"), max_digits=8, decimal_places=2)
-    description: str = Field(min_length=10, max_length=2000)
+    lecture_hours: Decimal | None = Field(default=None, ge=0, max_digits=6, decimal_places=2)
+    tutorial_hours: Decimal | None = Field(default=None, ge=0, max_digits=6, decimal_places=2)
+    practical_hours: Decimal | None = Field(default=None, ge=0, max_digits=6, decimal_places=2)
+    description: str = Field(min_length=1, max_length=10000)
     learning_objectives: list[str] = Field(min_length=1, max_length=20)
     course_outcomes: list[CurriculumCourseOutcome] = Field(min_length=1, max_length=20)
     units: list[CurriculumUnit] = Field(min_length=1, max_length=20)
@@ -823,7 +829,7 @@ class CurriculumCourse(StructuredSchema):
 class CurriculumSemester(StructuredSchema):
     semester_number: int = Field(ge=1, le=24)
     title: str = Field(min_length=2, max_length=120)
-    courses: list[CurriculumCourse] = Field(min_length=1, max_length=30)
+    courses: list[CurriculumCourse] = Field(min_length=1, max_length=500)
 
 
 class CurriculumOutcomeMapping(StructuredSchema):
@@ -838,8 +844,8 @@ class GeneratedCurriculumContent(StructuredSchema):
     programme_outcomes: list[CurriculumOutcome] = Field(min_length=1, max_length=24)
     programme_specific_outcomes: list[CurriculumOutcome] = Field(min_length=1, max_length=24)
     semesters: list[CurriculumSemester] = Field(min_length=1, max_length=24)
-    co_po_mapping: list[CurriculumOutcomeMapping] = Field(min_length=1, max_length=500)
-    co_pso_mapping: list[CurriculumOutcomeMapping] = Field(min_length=1, max_length=500)
+    co_po_mapping: list[CurriculumOutcomeMapping] = Field(min_length=1, max_length=10_000)
+    co_pso_mapping: list[CurriculumOutcomeMapping] = Field(min_length=1, max_length=10_000)
 
 class SemesterCreditDistribution(StructuredSchema):
     semester_number: int = Field(ge=1, le=24)
@@ -852,12 +858,21 @@ class CurriculumDraftContent(GeneratedCurriculumContent):
     credit_distribution: list[SemesterCreditDistribution] = Field(min_length=1, max_length=24)
 
 
+class CurriculumGenerationProgress(BaseModel):
+    stage: str
+    completed_semesters: int = Field(ge=0, le=24)
+    total_semesters: int = Field(ge=1, le=24)
+    current_semester: int | None = Field(default=None, ge=1, le=24)
+    message: str
+
+
 class CurriculumGenerationResponse(BaseModel):
     id: uuid.UUID
     programme_id: uuid.UUID
     status: str
     model: str
     curriculum: CurriculumDraftContent | None
+    progress: CurriculumGenerationProgress | None = None
     failure_reason: str | None
     created_at: datetime
     updated_at: datetime

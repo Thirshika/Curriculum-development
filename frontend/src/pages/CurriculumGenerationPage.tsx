@@ -1,17 +1,21 @@
 import { Children, isValidElement, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import axios from "axios";
-import { ArrowUpRight, Copy, Download, FileText, History, Image, Library, LoaderCircle, Maximize2, MessageCircle, Minus, Minimize2, Pencil, Plus, Save, Search, Send, Sparkles, Square, Trash2, Upload, X } from "lucide-react";
-import { createPortal } from "react-dom";
+import { ArrowUpRight, Copy, Download, FileText, GraduationCap, History, Image, Library, LoaderCircle, MessageCircle, Pencil, Plus, Search, Send, Sparkles, Square, Trash2, Upload, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Link } from "react-router-dom";
 import api from "../api/client";
+import CurriculumGenerationDialog from "../components/CurriculumGenerationDialog";
 import PortalLayout from "../components/PortalLayout";
-import type { CurriculumGeneration, Programme } from "../types";
+import type { Programme } from "../types";
 
 function getErrorMessage(error: unknown) {
   if (axios.isAxiosError(error)) {
-    const detail: unknown = error.response?.data?.detail;
+    const response = error.response;
+    const responseData: unknown = response?.data;
+    const detail: unknown = responseData && typeof responseData === "object" && "detail" in responseData
+      ? responseData.detail
+      : undefined;
     if (typeof detail === "string") return detail;
     if (Array.isArray(detail)) {
       const messages = detail
@@ -19,15 +23,14 @@ function getErrorMessage(error: unknown) {
         .filter((message): message is string => message !== null);
       if (messages.length > 0) return messages.join(" ");
     }
-    return "The request could not be completed.";
+    if (response) return `The server returned HTTP ${response.status} while processing the request.`;
+    if (error.code === "ERR_NETWORK") return "The backend could not be reached. Check that the API server is running.";
+    if (error.code === "ECONNABORTED") return "The request timed out. Please try again.";
+    return error.message || "The request could not be completed.";
   }
-  if (error instanceof SyntaxError) return "The curriculum editor contains invalid JSON.";
+  if (error instanceof SyntaxError) return "The assistant returned an invalid response.";
   if (error instanceof Error) return error.message;
   return "The request could not be completed.";
-}
-
-function toEditorValue(job: CurriculumGeneration) {
-  return job.curriculum ? JSON.stringify(job.curriculum, null, 2) : "";
 }
 
 type ChatMessage = {
@@ -112,25 +115,24 @@ const suggestedQuestions = [
   "Help me understand regulatory guidelines.",
 ];
 
+const chatStarterPrompts = [
+  { title: "Generate a new curriculum", prompt: "Help me generate a new curriculum for my programme.", icon: FileText },
+  { title: "Analyse an uploaded sample curriculum", prompt: "Analyse the sample curriculum I have uploaded.", icon: Upload },
+  { title: "Verify UGC credit requirements", prompt: "Help me verify the UGC credit requirements for my programme.", icon: Library },
+  { title: "Find university syllabus references", prompt: "Help me find syllabus references for my programme.", icon: Search },
+  { title: "Generate course outcomes", prompt: "Help me generate course outcomes for my curriculum.", icon: Sparkles },
+  { title: "Compare subjects across universities", prompt: "Help me compare these subjects across universities.", icon: Copy },
+];
+
 export default function CurriculumGenerationPage() {
   const [programmes, setProgrammes] = useState<Programme[]>([]);
   const [programmeId, setProgrammeId] = useState("");
-  const [sampleCurriculumFile, setSampleCurriculumFile] = useState<File | null>(null);
-  const [sampleCurriculumUrl, setSampleCurriculumUrl] = useState("");
-  const [generations, setGenerations] = useState<CurriculumGeneration[]>([]);
-  const [selected, setSelected] = useState<CurriculumGeneration | null>(null);
-  const [editor, setEditor] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [libraryIds, setLibraryIds] = useState<string[]>([]);
+  const [showCurriculumGenerator, setShowCurriculumGenerator] = useState(false);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [chatInput, setChatInput] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
   const [chatError, setChatError] = useState("");
-  const [chatOpen, setChatOpen] = useState(false);
-  const [chatFullscreen, setChatFullscreen] = useState(false);
+  const chatFullscreen = true;
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [recentChats, setRecentChats] = useState<ChatSession[]>([]);
   const [chatHistoryBusy, setChatHistoryBusy] = useState(false);
@@ -144,6 +146,7 @@ export default function CurriculumGenerationPage() {
   const [copiedLabel, setCopiedLabel] = useState("");
   const chatEndRef = useRef<HTMLDivElement>(null);
   const chatFileInputRef = useRef<HTMLInputElement>(null);
+  const chatInputRef = useRef<HTMLTextAreaElement>(null);
   const chatAbortController = useRef<AbortController | null>(null);
   const selectedProgramme = programmes.find((programme) => programme.id === programmeId);
 
@@ -167,124 +170,18 @@ export default function CurriculumGenerationPage() {
     chatAbortController.current?.abort();
   }, []);
 
-  const loadGenerations = useCallback(async (id: string) => {
-    if (!id) {
-      setGenerations([]);
-      setSelected(null);
-      setEditor("");
-      return;
-    }
-    const [{ data }, { data: libraryItems }] = await Promise.all([
-      api.get<CurriculumGeneration[]>(`/ai-generation/programmes/${id}`),
-      api.get<{ generation_job_id: string }[]>("/curricula", { params: { programme_id: id, limit: 100 } }),
-    ]);
-    setGenerations(data);
-    setLibraryIds(libraryItems.map((item) => item.generation_job_id));
-    setSelected(data[0] ?? null);
-    setEditor(data[0] ? toEditorValue(data[0]) : "");
-  }, []);
-
   useEffect(() => {
     async function loadProgrammes() {
-      setLoading(true);
       try {
         const { data } = await api.get<Programme[]>("/programmes", { params: { status: "active", limit: 100 } });
         setProgrammes(data);
         setProgrammeId(data[0]?.id ?? "");
-        setError("");
       } catch (reason) {
-        setError(getErrorMessage(reason));
-      } finally {
-        setLoading(false);
+        setChatError(getErrorMessage(reason));
       }
     }
     void loadProgrammes();
   }, []);
-
-  useEffect(() => {
-    if (!programmeId) return;
-    void loadGenerations(programmeId).catch((reason: unknown) => setError(getErrorMessage(reason)));
-  }, [loadGenerations, programmeId]);
-
-  useEffect(() => {
-    if (!sampleCurriculumFile) {
-      setSampleCurriculumUrl("");
-      return;
-    }
-
-    const url = URL.createObjectURL(sampleCurriculumFile);
-    setSampleCurriculumUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [sampleCurriculumFile]);
-
-  function chooseGeneration(job: CurriculumGeneration) {
-    setSelected(job);
-    setEditor(toEditorValue(job));
-    setError("");
-  }
-
-  async function generate() {
-    if (!programmeId) return;
-    setBusy(true);
-    setError("");
-    setNotice("");
-    try {
-      const endpoint = `/ai-generation/programmes/${programmeId}`;
-      let response;
-      if (sampleCurriculumFile) {
-        const formData = new FormData();
-        formData.append("sample_curriculum", sampleCurriculumFile);
-        response = await api.post<CurriculumGeneration>(endpoint, formData);
-      } else {
-        response = await api.post<CurriculumGeneration>(endpoint);
-      }
-      const { data } = response;
-      setSelected(data);
-      setEditor(toEditorValue(data));
-      setGenerations((current) => [data, ...current]);
-      setNotice("Curriculum draft generated. Review and edit the draft before using it.");
-    } catch (reason) {
-      setError(getErrorMessage(reason));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function saveDraft() {
-    if (!selected) return;
-    setBusy(true);
-    setError("");
-    setNotice("");
-    try {
-      const content: unknown = JSON.parse(editor);
-      const { data } = await api.patch<CurriculumGeneration>(`/ai-generation/${selected.id}`, content);
-      setSelected(data);
-      setEditor(toEditorValue(data));
-      setGenerations((current) => current.map((job) => job.id === data.id ? data : job));
-      setNotice("Draft saved.");
-    } catch (reason) {
-      setError(getErrorMessage(reason));
-    } finally {
-      setBusy(false);
-    }
-
-  }
-
-  async function addToLibrary() {
-    if (!selected) return;
-    setBusy(true);
-    setError("");
-    setNotice("");
-    try {
-      await api.post("/curricula", { generation_job_id: selected.id });
-      setLibraryIds((current) => [...current, selected.id]);
-      setNotice("Curriculum draft added to the library. You can create new versions, export documents, and publish it there.");
-    } catch (reason) {
-      setError(getErrorMessage(reason));
-    } finally {
-      setBusy(false);
-    }
-  }
 
   async function requestChatReply(messages: ChatMessage[], attachments: File[]) {
     setChatError("");
@@ -354,6 +251,27 @@ export default function CurriculumGenerationPage() {
           ? current.slice(0, -1)
           : current;
       });
+    }
+  }
+
+  function addChatAttachments(files: File[]) {
+    if (files.length === 0) return;
+    const validFiles = files.filter((file) => CHAT_ATTACHMENT_TYPES.includes(file.type));
+    const emptyFile = files.find((file) => file.size === 0);
+    const oversizedFile = files.find((file) => file.size > MAX_CHAT_ATTACHMENT_BYTES);
+    if (validFiles.length !== files.length) {
+      setChatError("Attach PDF, DOCX, JPG, PNG, or WEBP files only.");
+    } else if (emptyFile) {
+      setChatError(`${emptyFile.name} is empty.`);
+    } else if (oversizedFile) {
+      setChatError(`${oversizedFile.name} exceeds the 10 MB per-file limit.`);
+    } else if (chatAttachments.length + files.length > MAX_CHAT_ATTACHMENTS) {
+      setChatError(`Attach up to ${MAX_CHAT_ATTACHMENTS} files per message.`);
+    } else if ([...chatAttachments, ...files].reduce((total, file) => total + file.size, 0) > MAX_CHAT_TOTAL_ATTACHMENT_BYTES) {
+      setChatError("The combined attachment size must be no larger than 20 MB.");
+    } else {
+      setChatAttachments((current) => [...current, ...files]);
+      setChatError("");
     }
   }
 
@@ -498,138 +416,106 @@ export default function CurriculumGenerationPage() {
   }
 
   useEffect(() => {
-    if (!chatOpen) return;
     const timer = window.setTimeout(() => void loadRecentChats(chatSearch), showRecentChats ? 250 : 0);
     return () => window.clearTimeout(timer);
-  }, [chatOpen, chatSearch, showRecentChats, loadRecentChats]);
+  }, [chatSearch, showRecentChats, loadRecentChats]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  }, [chatMessages, chatBusy, chatOpen]);
+  }, [chatMessages, chatBusy]);
+
+  useEffect(() => {
+    const textarea = chatInputRef.current;
+    if (!textarea) return;
+    textarea.style.height = "auto";
+    textarea.style.height = `${textarea.scrollHeight}px`;
+  }, [chatInput]);
 
   return <PortalLayout role="admin">
-    <div className="flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
-      <div>
-        <p className="text-sm font-medium text-navy">PHASE 5 · AI-ASSISTED DRAFTING</p>
-        <h1 className="mt-2 text-[30px] font-bold tracking-tight text-ink">Curriculum generation</h1>
-        <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-500">Generate a structured programme draft for Admin review and editing.</p>
-      </div>
-      <Link to="/admin/programmes" className="inline-flex items-center gap-2 text-sm font-semibold text-navy hover:underline">Programme management <ArrowUpRight size={16} /></Link>
-    </div>
-    {notice && <div role="status" className="mt-5 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{notice}</div>}
-    {error && <div role="alert" className="mt-5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{error}</div>}
-
-    <section className="mt-7 rounded-2xl border border-slate-200 bg-white p-5 shadow-card sm:p-6">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-end">
-        <label className="flex-1 text-sm font-medium text-slate-700">Active programme
-          <select className="form-input mt-2" value={programmeId} disabled={loading || busy} onChange={(event) => setProgrammeId(event.target.value)}>
-            <option value="">Select a programme</option>
-            {programmes.map((programme) => <option key={programme.id} value={programme.id}>{programme.university_name} · {programme.name} · {programme.academic_year}</option>)}
-          </select>
-        </label>
-        <button onClick={() => void generate()} disabled={!programmeId || busy || loading} className="inline-flex items-center justify-center gap-2 rounded-xl bg-navy px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#102f5e] disabled:cursor-not-allowed disabled:opacity-50">
-          {busy ? <LoaderCircle className="animate-spin" size={16} /> : <Sparkles size={16} />}
-          Generate complete draft
+    <div className="-my-6 flex h-[calc(100dvh-144px)] min-h-[420px] flex-col gap-3 md:-my-8 md:gap-4 lg:h-[calc(100dvh-92px)]">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
+        <button type="button" onClick={() => setShowCurriculumGenerator(true)} className="inline-flex items-center gap-2 rounded-lg bg-navy px-3 py-2 text-sm font-semibold text-white hover:bg-[#102f5e]">
+          <Sparkles size={15} />Generate complete curriculum
         </button>
+        <Link to="/admin/programmes" className="inline-flex items-center gap-2 text-sm font-semibold text-navy hover:underline">Programme management <ArrowUpRight size={16} /></Link>
       </div>
-      {!loading && programmes.length === 0 && <p className="mt-4 text-sm text-slate-500">Create an active programme before generating a curriculum.</p>}
-
-    </section>
-
-    <section className="mt-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-card sm:p-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="text-base font-bold text-ink">Sample Curriculum</h2>
-          <p className="mt-1 text-sm text-slate-500">Upload a curriculum PDF for the AI to use as a structure and presentation reference.</p>
-        </div>
-        <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
-          <Upload size={16} />
-          {sampleCurriculumFile ? "Choose another PDF" : "Upload sample curriculum"}
-          <input
-            type="file"
-            accept=".pdf,application/pdf"
-            className="sr-only"
-            onChange={(event) => {
-              const file = event.target.files?.[0];
-              if (!file) return;
-              if (file.type !== "application/pdf" && !file.name.toLowerCase().endsWith(".pdf")) {
-                setError("Choose a PDF file for the sample curriculum.");
-                event.target.value = "";
-                return;
-              }
-              setError("");
-              setSampleCurriculumFile(file);
-            }}
-          />
-        </label>
-      </div>
-      <p className="mt-3 text-xs text-slate-500">The selected PDF is sent to the AI only when you generate. Its text is used as a structure reference; Course Library remains authoritative for course names, semesters, and credits. The PDF is not stored by this app.</p>
-      {sampleCurriculumFile && sampleCurriculumUrl && <div className="mt-4 overflow-hidden rounded-xl border border-slate-200">
-        <div className="flex items-center justify-between gap-3 border-b border-slate-200 bg-slate-50 px-4 py-2.5">
-          <p className="truncate text-sm font-medium text-slate-700">{sampleCurriculumFile.name}</p>
-          <button type="button" onClick={() => setSampleCurriculumFile(null)} aria-label="Remove sample curriculum" className="shrink-0 rounded-lg p-1.5 text-slate-500 hover:bg-slate-200 hover:text-slate-800">
-            <X size={16} />
-          </button>
-        </div>
-        <iframe title="Sample curriculum PDF preview" src={sampleCurriculumUrl} className="h-[70vh] min-h-[480px] w-full" />
-      </div>}
-    </section>
-
-    {generations.length > 0 && <div className="mt-6 flex flex-wrap gap-2" aria-label="Generation history">
-      {generations.map((job) => <button key={job.id} onClick={() => chooseGeneration(job)} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${selected?.id === job.id ? "border-blue-200 bg-blue-50 text-navy" : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"}`}>
-        {new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(job.created_at))} · {job.status}
-      </button>)}
-    </div>}
-
-    {selected && <section className="mt-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-card sm:p-6">
-      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
-        <div><h2 className="text-base font-bold text-ink">Structured curriculum draft</h2><p className="mt-1 text-xs text-slate-500">Model {selected.model} · status {selected.status} · last updated {new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(selected.updated_at))}</p></div>
-        {selected.status === "completed" && <div className="flex flex-wrap gap-2"><button onClick={() => void saveDraft()} disabled={busy} className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"><Save size={16} />Save edited draft</button><button onClick={() => void addToLibrary()} disabled={busy || libraryIds.includes(selected.id)} className="inline-flex items-center justify-center gap-2 rounded-xl bg-navy px-3 py-2 text-sm font-semibold text-white hover:bg-[#102f5e] disabled:opacity-50"><Library size={16} />{libraryIds.includes(selected.id) ? "In curriculum library" : "Add to library"}</button></div>}
-      </div>
-      {selected.failure_reason && <p role="alert" className="mt-4 rounded-lg bg-rose-50 p-3 text-sm text-rose-700">{selected.failure_reason}</p>}
-      {selected.curriculum && <div className="mt-5">
-        <label className="text-sm font-semibold text-slate-700">Editable curriculum JSON
-          <textarea className="form-input mt-2 min-h-[620px] font-mono text-xs leading-5" spellCheck={false} value={editor} onChange={(event) => setEditor(event.target.value)} />
-        </label>
-      </div>}
-    </section>}
-
-    {createPortal(<div className={chatFullscreen ? "fixed inset-0 z-[100] h-[100dvh] w-screen" : "fixed bottom-4 right-4 z-40 sm:bottom-6 sm:right-6"}>
-      {chatOpen ? <section
-        role="dialog"
+      <section
+        role="region"
         aria-labelledby="curriculum-assistant-heading"
-        className={chatFullscreen
-          ? "flex h-[100dvh] w-full flex-col overflow-hidden bg-white"
-          : "flex h-[min(740px,calc(100dvh-2rem))] w-[calc(100vw-2rem)] max-w-[480px] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"}
+        className="flex min-h-0 flex-1 flex-row overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm"
       >
-        <header className="flex shrink-0 items-center justify-between gap-3 bg-navy px-4 py-3.5 text-white sm:px-5">
+        {chatFullscreen && <aside className="hidden h-full w-[284px] shrink-0 flex-col border-r border-indigo-100 bg-[#f7f8ff] p-5 md:flex">
+          <div className="mb-6 flex items-center gap-3 px-1">
+            <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-indigo-100 text-navy"><GraduationCap size={24} /></span>
+            <h2 className="text-sm font-bold leading-tight text-slate-900">Curriculum<br />AI Assistant</h2>
+          </div>
+          <button type="button" onClick={startNewChat} disabled={chatBusy} className="inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-lg bg-navy px-3 text-sm font-semibold text-white shadow-sm transition hover:bg-[#102f5e] disabled:opacity-50">
+            <Plus size={18} />New Chat
+          </button>
+          <label className="relative mt-4 block shrink-0">
+            <Search size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+            <input
+              className="form-input h-10 border-indigo-100 bg-white pr-9 text-sm shadow-sm transition focus:border-indigo-300"
+              style={{ paddingLeft: "2.5rem" }}
+              aria-label="Search conversations"
+              placeholder="Search conversations..."
+              value={chatSearch}
+              onChange={(event) => setChatSearch(event.target.value)}
+            />
+          </label>
+          <h3 className="mb-2 mt-6 shrink-0 text-xs font-bold uppercase tracking-wide text-slate-600">Recent Chats</h3>
+          <div className="min-h-0 flex-1 space-y-1 overflow-y-auto">
+            {chatHistoryBusy && <p className="px-2 py-3 text-center text-xs text-slate-500">Loading chats…</p>}
+            {!chatHistoryBusy && recentChats.length === 0 && <p className="px-2 py-3 text-xs leading-5 text-slate-500">{chatSearch ? "No matching conversations." : "Your conversations will appear here."}</p>}
+            {recentChats.map((chat) => <div key={chat.id} className={`group rounded-xl px-2 py-2 ${activeChatId === chat.id ? "bg-indigo-100/80" : "hover:bg-indigo-50"}`}>
+              {renamingChatId === chat.id ? <form className="flex flex-col gap-2" onSubmit={(event) => { event.preventDefault(); void renameRecentChat(chat.id); }}>
+                <input className="form-input min-w-0 px-2 py-1 text-xs" aria-label="New conversation title" maxLength={120} value={chatRenameValue} onChange={(event) => setChatRenameValue(event.target.value)} />
+                <div className="flex gap-2">
+                  <button type="submit" className="text-xs font-semibold text-navy hover:underline">Save</button>
+                  <button type="button" onClick={() => setRenamingChatId(null)} className="text-xs text-slate-500 hover:underline">Cancel</button>
+                </div>
+              </form> : <div className="flex items-start gap-2">
+                <button type="button" onClick={() => void openRecentChat(chat.id)} className="flex min-w-0 flex-1 items-start gap-2 text-left">
+                  <MessageCircle className="mt-0.5 shrink-0 text-slate-500" size={17} />
+                  <span className="min-w-0">
+                    <span className="block truncate text-xs font-medium text-slate-800">{chat.title}</span>
+                    <span className="mt-0.5 block text-[11px] text-slate-500">{new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(chat.updated_at))}</span>
+                  </span>
+                </button>
+                <div className="flex shrink-0 opacity-100 md:opacity-0 md:group-hover:opacity-100">
+                  <button type="button" onClick={() => { setRenamingChatId(chat.id); setChatRenameValue(chat.title); }} aria-label={`Rename ${chat.title}`} title="Rename" className="rounded p-1 text-slate-500 hover:bg-white hover:text-navy"><Pencil size={13} /></button>
+                  <button type="button" onClick={() => void deleteRecentChat(chat.id)} aria-label={`Delete ${chat.title}`} title="Delete" className="rounded p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700"><Trash2 size={13} /></button>
+                </div>
+              </div>}
+            </div>)}
+          </div>
+        </aside>}
+        <div className={chatFullscreen ? "flex min-w-0 flex-1 flex-col overflow-hidden bg-white" : "flex min-h-0 flex-1 flex-col overflow-hidden"}>
+        <header className={`flex shrink-0 items-center justify-between gap-3 px-4 py-3.5 sm:px-5 ${chatFullscreen ? "border-b border-slate-100 bg-white text-slate-900" : "bg-navy text-white"}`}>
           <div className="flex min-w-0 items-center gap-3">
-            <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-white/15"><MessageCircle size={19} /></div>
+            <div className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl ${chatFullscreen ? "bg-indigo-50 text-indigo-600" : "bg-white/15"}`}>{chatFullscreen ? <Sparkles size={19} /> : <MessageCircle size={19} />}</div>
             <div className="min-w-0">
               <h2 id="curriculum-assistant-heading" className="truncate text-sm font-bold sm:text-base">Curriculum AI Assistant</h2>
-              <p className="mt-0.5 text-[11px] text-blue-100">Ask any question or get curriculum help</p>
+              {!chatFullscreen && <p className="mt-0.5 text-[11px] text-blue-100">Ask any question or get curriculum help</p>}
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1">
-            <button type="button" onClick={() => setShowRecentChats(true)} aria-label="Recent chats" title="Recent chats" className="rounded-lg p-2 text-blue-100 hover:bg-white/15 hover:text-white"><History size={17} /></button>
-            <button type="button" onClick={startNewChat} disabled={chatBusy} aria-label="New chat" title="New chat" className="rounded-lg p-2 text-blue-100 hover:bg-white/15 hover:text-white disabled:opacity-50"><Plus size={18} /></button>
-            <button type="button" onClick={() => setChatFullscreen((fullscreen) => !fullscreen)} aria-label={chatFullscreen ? "Exit full screen" : "Expand to full screen"} title={chatFullscreen ? "Exit full screen" : "Expand to full screen"} className="rounded-lg p-2 text-blue-100 hover:bg-white/15 hover:text-white">
-              {chatFullscreen ? <Minimize2 size={18} /> : <Maximize2 size={18} />}
-            </button>
-            <button type="button" onClick={() => setChatOpen(false)} aria-label="Minimize chatbot" title="Minimize" className="rounded-lg p-2 text-blue-100 hover:bg-white/15 hover:text-white"><Minus size={18} /></button>
-            <button type="button" onClick={() => setChatOpen(false)} aria-label="Close chatbot" title="Close" className="rounded-lg p-2 text-blue-100 hover:bg-white/15 hover:text-white"><X size={18} /></button>
+            <button type="button" onClick={() => setShowRecentChats(true)} aria-label="Recent chats" title="Recent chats" className={chatFullscreen ? "rounded-lg p-2 text-slate-500 hover:bg-slate-100 md:hidden" : "rounded-lg p-2 text-blue-100 hover:bg-white/15 hover:text-white"}><History size={17} /></button>
+            {!chatFullscreen && <button type="button" onClick={startNewChat} disabled={chatBusy} aria-label="New chat" title="New chat" className="rounded-lg p-2 text-blue-100 hover:bg-white/15 hover:text-white disabled:opacity-50"><Plus size={18} /></button>}
+            {chatFullscreen && <button type="button" onClick={startNewChat} disabled={chatBusy} aria-label="New chat" title="New chat" className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 disabled:opacity-50 md:hidden"><Plus size={18} /></button>}
           </div>
         </header>
-        <div className="flex min-h-0 flex-1 flex-col p-3 sm:p-4">
+        <div className={`flex min-h-0 flex-1 flex-col ${chatFullscreen ? "p-0" : "p-3 sm:p-4"}`}>
           {showRecentChats ? <div className="min-h-0 flex-1 overflow-y-auto rounded-xl bg-slate-50 p-3 sm:p-4">
             <div className="mb-3 flex items-center justify-between gap-2">
               <h3 className="text-sm font-bold text-ink">Recent chats</h3>
               <button type="button" onClick={() => setShowRecentChats(false)} className="text-xs font-semibold text-navy hover:underline">Back to chat</button>
             </div>
             <label className="relative mb-3 block">
-              <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
               <input
-                className="form-input pl-9"
+                className="form-input h-10 border-slate-200 bg-white pr-9 text-sm shadow-sm transition focus:border-indigo-300"
+                style={{ paddingLeft: "2.5rem" }}
                 aria-label="Search conversations"
                 placeholder="Search conversations"
                 value={chatSearch}
@@ -655,16 +541,35 @@ export default function CurriculumGenerationPage() {
               </div>)}
             </div>
           </div> : <>
-          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto rounded-xl bg-slate-50 p-3 sm:p-4" aria-live="polite">
-            {chatMessages.length === 0 && <div className="flex gap-2.5">
+          <div className={chatFullscreen ? "flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto bg-white px-4 py-6 sm:px-8" : "min-h-0 flex-1 space-y-3 overflow-y-auto rounded-xl bg-slate-50 p-3 sm:p-4"} aria-live="polite">
+            {chatFullscreen && chatMessages.length === 0 && <div className="mx-auto my-auto flex w-full max-w-4xl flex-col items-center py-8 text-center sm:py-12">
+              <div className="mb-3 grid h-20 w-28 place-items-center rounded-full bg-gradient-to-br from-indigo-50 to-blue-100 text-navy"><GraduationCap size={58} strokeWidth={1.7} /></div>
+              <h1 className="text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl">How can I help with your curriculum?</h1>
+              <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600 sm:text-base">Ask questions, generate curricula, analyse regulations and explore your course library.</p>
+              <div className="mt-6 grid w-full max-w-3xl grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {chatStarterPrompts.map(({ title, prompt, icon: Icon }) => <button
+                  key={title}
+                  type="button"
+                  disabled={chatBusy}
+                  onClick={() => void sendChatMessage(prompt)}
+                  className="flex min-h-[58px] items-center gap-3 rounded-2xl border border-indigo-100 bg-white px-4 py-3 text-left text-xs font-medium text-slate-800 shadow-sm transition hover:border-indigo-300 hover:bg-indigo-50/50 disabled:opacity-50 sm:text-sm"
+                >
+                  <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-indigo-50 text-indigo-700"><Icon size={16} /></span>
+                  <span>{title}</span>
+                </button>)}
+              </div>
+            </div>}
+            {!chatFullscreen && chatMessages.length === 0 && <div className="flex gap-2.5">
               <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-blue-100 text-navy"><Sparkles size={16} /></span>
               <p className="max-w-[85%] rounded-2xl rounded-tl-sm bg-white px-3.5 py-3 text-sm leading-6 text-slate-700 shadow-sm">
                 Hello! I&apos;m your AI Assistant. Ask me anything, or get help with curriculum design!
               </p>
             </div>}
-            {chatMessages.map((message, index) => <div key={`${index}-${message.role}`} className={`flex gap-2.5 ${message.role === "user" ? "justify-end" : ""}`}>
-              {message.role === "assistant" && <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-blue-100 text-navy"><Sparkles size={16} /></span>}
-              <div className={`max-w-[90%] break-words rounded-2xl px-3.5 py-3 text-sm leading-6 ${message.role === "user" ? "rounded-tr-sm bg-navy text-white" : "rounded-tl-sm bg-white text-slate-700 shadow-sm"}`}>
+            {chatMessages.map((message, index) => <div key={`${index}-${message.role}`} className={`flex gap-2.5 ${chatFullscreen ? "mx-auto w-full max-w-5xl" : ""} ${message.role === "user" ? "justify-end" : ""}`}>
+              {message.role === "assistant" && <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-full ${chatFullscreen ? "bg-indigo-50 text-indigo-700" : "bg-blue-100 text-navy"}`}><Sparkles size={16} /></span>}
+              <div className={`max-w-[90%] break-words rounded-2xl px-3.5 py-3 text-sm leading-6 ${chatFullscreen
+                ? message.role === "user" ? "rounded-tr-sm bg-indigo-100 text-slate-900" : "rounded-tl-sm border border-slate-100 bg-white text-slate-700 shadow-sm"
+                : message.role === "user" ? "rounded-tr-sm bg-navy text-white" : "rounded-tl-sm bg-white text-slate-700 shadow-sm"}`}>
                 {message.role === "assistant" ? <div className="chat-markdown">
                   <ReactMarkdown
                     remarkPlugins={[remarkGfm]}
@@ -724,7 +629,7 @@ export default function CurriculumGenerationPage() {
                     </button>;
                   })}
                 </div>}
-                {message.role === "user" && !message.attachments?.length && <button type="button" disabled={chatBusy} onClick={() => editUserMessage(index)} className="mt-1 inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-white/70 hover:bg-white/10 hover:text-white disabled:opacity-50">
+                {message.role === "user" && !message.attachments?.length && <button type="button" disabled={chatBusy} onClick={() => editUserMessage(index)} className={`mt-1 inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium disabled:opacity-50 ${chatFullscreen ? "text-slate-500 hover:bg-white/70 hover:text-slate-800" : "text-white/70 hover:bg-white/10 hover:text-white"}`}>
                   <Pencil size={12} />Edit
                 </button>}
               </div>
@@ -732,22 +637,22 @@ export default function CurriculumGenerationPage() {
             {chatBusy && <div className="flex items-center gap-2 text-sm text-slate-500"><LoaderCircle className="animate-spin" size={16} />Thinking…</div>}
             <div ref={chatEndRef} />
           </div>
-          {chatMessages.length === 0 && <div className="mt-3 flex flex-wrap gap-2">
+          {!chatFullscreen && chatMessages.length === 0 && <div className="mt-3 flex flex-wrap gap-2">
             {suggestedQuestions.map((question) => <button key={question} type="button" disabled={chatBusy} onClick={() => void sendChatMessage(question)} className="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-left text-xs font-medium text-slate-600 hover:border-blue-200 hover:bg-blue-50 hover:text-navy disabled:opacity-50">{question}</button>)}
           </div>}
-          {chatError && <p role="alert" className="mt-2 text-xs text-rose-700">{chatError}</p>}
-          {editingMessageIndex !== null && <div className="mt-3 flex items-center justify-between rounded-lg bg-blue-50 px-3 py-2 text-xs text-blue-900">
+          {chatError && <p role="alert" className={`mt-2 text-xs text-rose-700 ${chatFullscreen ? "px-4 sm:px-8" : ""}`}>{chatError}</p>}
+          {editingMessageIndex !== null && <div className={`mt-3 flex items-center justify-between rounded-lg bg-blue-50 px-3 py-2 text-xs text-blue-900 ${chatFullscreen ? "mx-4 sm:mx-8" : ""}`}>
             <span>Editing a previous message. Newer messages will be replaced.</span>
             <button type="button" onClick={() => { setEditingMessageIndex(null); setChatInput(""); }} className="font-semibold hover:underline">Cancel</button>
           </div>}
-          {chatAttachments.length > 0 && <div className="mt-3 flex shrink-0 flex-wrap gap-2" aria-label="Files to attach">
+          {chatAttachments.length > 0 && <div className={`mt-3 flex shrink-0 flex-wrap gap-2 ${chatFullscreen ? "mx-4 sm:mx-8" : ""}`} aria-label="Files to attach">
             {chatAttachments.map((file, index) => <span key={`${file.name}-${index}`} className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700">
               {file.type.startsWith("image/") ? <Image size={14} /> : <FileText size={14} />}
               <span className="max-w-[220px] truncate">{file.name}</span>
               <button type="button" onClick={() => setChatAttachments((current) => current.filter((_, fileIndex) => fileIndex !== index))} aria-label={`Remove ${file.name}`} className="rounded p-0.5 text-slate-500 hover:bg-slate-200"><X size={13} /></button>
             </span>)}
           </div>}
-          <form className="mt-3 flex shrink-0 gap-2" onSubmit={(event) => { event.preventDefault(); void sendChatMessage(chatInput, chatAttachments); }}>
+          <form className={`mt-3 flex shrink-0 items-end gap-2 ${chatFullscreen ? "mx-auto w-full max-w-5xl px-4 sm:px-8" : ""}`} onSubmit={(event) => { event.preventDefault(); void sendChatMessage(chatInput, chatAttachments); }}>
             <input
               ref={chatFileInputRef}
               type="file"
@@ -758,36 +663,53 @@ export default function CurriculumGenerationPage() {
               onChange={(event) => {
                 const selectedFiles = Array.from(event.currentTarget.files ?? []);
                 event.currentTarget.value = "";
-                const validFiles = selectedFiles.filter((file) => CHAT_ATTACHMENT_TYPES.includes(file.type));
-                const emptyFile = selectedFiles.find((file) => file.size === 0);
-                const oversizedFile = selectedFiles.find((file) => file.size > MAX_CHAT_ATTACHMENT_BYTES);
-                if (validFiles.length !== selectedFiles.length) {
-                  setChatError("Attach PDF, DOCX, JPG, PNG, or WEBP files only.");
-                } else if (emptyFile) {
-                  setChatError(`${emptyFile.name} is empty.`);
-                } else if (oversizedFile) {
-                  setChatError(`${oversizedFile.name} exceeds the 10 MB per-file limit.`);
-                } else if (chatAttachments.length + selectedFiles.length > MAX_CHAT_ATTACHMENTS) {
-                  setChatError(`Attach up to ${MAX_CHAT_ATTACHMENTS} files per message.`);
-                } else if ([...chatAttachments, ...selectedFiles].reduce((total, file) => total + file.size, 0) > MAX_CHAT_TOTAL_ATTACHMENT_BYTES) {
-                  setChatError("The combined attachment size must be no larger than 20 MB.");
-                } else {
-                  setChatAttachments((current) => [...current, ...selectedFiles]);
-                  setChatError("");
-                }
+                addChatAttachments(selectedFiles);
               }}
             />
             <button type="button" onClick={() => chatFileInputRef.current?.click()} disabled={chatBusy || chatAttachments.length >= MAX_CHAT_ATTACHMENTS} aria-label="Attach files or images" title="Attach files or images" className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50">
               <Plus size={20} />
             </button>
-            <input
+            <textarea
+              ref={chatInputRef}
               className="form-input min-w-0 flex-1"
               aria-label="Message the curriculum assistant"
-              placeholder="Ask a question…"
+              placeholder="Ask a question or paste an image…"
+              rows={1}
               value={chatInput}
               maxLength={2000}
               onChange={(event) => setChatInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  event.currentTarget.form?.requestSubmit();
+                }
+              }}
+              onPaste={(event) => {
+                const imageItems = Array.from(event.clipboardData.items)
+                  .filter((item) => item.kind === "file" && item.type.startsWith("image/"));
+                if (imageItems.length === 0) return;
+                event.preventDefault();
+                const timestamp = Date.now();
+                const files = imageItems.flatMap((item, index) => {
+                  const blob = item.getAsFile();
+                  if (!blob) return [];
+                  const type = blob.type || item.type;
+                  const extension = type === "image/jpeg" ? "jpg"
+                    : type === "image/png" ? "png"
+                      : type === "image/webp" ? "webp" : "img";
+                  return [new File([blob], `pasted-image-${timestamp}-${index + 1}.${extension}`, {
+                    type,
+                    lastModified: timestamp,
+                  })];
+                });
+                if (files.length === 0) {
+                  setChatError("The pasted image could not be read.");
+                  return;
+                }
+                addChatAttachments(files);
+              }}
               disabled={chatBusy}
+              style={{ maxHeight: "10rem", overflowY: "auto", resize: "none" }}
             />
             <button type="submit" disabled={(!chatInput.trim() && chatAttachments.length === 0) || chatBusy} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-navy px-3.5 py-2.5 text-sm font-semibold text-white hover:bg-[#102f5e] disabled:cursor-not-allowed disabled:opacity-50" aria-label="Send message">
               <Send size={16} /><span className="hidden sm:inline">Send</span>
@@ -796,21 +718,17 @@ export default function CurriculumGenerationPage() {
               <Square size={15} /><span className="hidden sm:inline">Stop</span>
             </button>}
           </form>
-          <p className="mt-2 shrink-0 text-[11px] text-slate-400">Attach up to 4 PDFs, Word documents, or images (10 MB each).</p>
+          <p className={`mt-2 shrink-0 pb-3 text-[11px] text-slate-400 ${chatFullscreen ? "px-4 text-center sm:px-8" : ""}`}>Enter to send · Shift+Enter for a new line · Paste an image with Ctrl+V or attach up to 4 PDFs, Word documents, or images (10 MB each).</p>
           </>}
         </div>
-      </section> : <button
-        type="button"
-        onClick={() => {
-          setChatFullscreen(true);
-          setChatOpen(true);
-        }}
-        aria-label="Open Curriculum AI Assistant"
-        title="Curriculum AI Assistant"
-        className="grid h-14 w-14 place-items-center rounded-full bg-navy text-white shadow-lg transition hover:-translate-y-0.5 hover:bg-[#102f5e] hover:shadow-xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-navy sm:h-16 sm:w-16"
-      >
-        <MessageCircle size={27} />
-      </button>}
-    </div>, document.body)}
+        </div>
+      </section>
+      <CurriculumGenerationDialog
+        open={showCurriculumGenerator}
+        programmes={programmes}
+        initialProgrammeId={programmeId}
+        onClose={() => setShowCurriculumGenerator(false)}
+      />
+    </div>
   </PortalLayout>;
 }

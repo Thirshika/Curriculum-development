@@ -301,6 +301,9 @@ export interface CurriculumCourse {
   title: string;
   category: string;
   credits: string;
+  lecture_hours: string | null;
+  tutorial_hours: string | null;
+  practical_hours: string | null;
   description: string;
   learning_objectives: string[];
   course_outcomes: CurriculumCourseOutcome[];
@@ -344,6 +347,13 @@ export interface CurriculumGeneration {
   status: "generating" | "completed" | "failed";
   model: string;
   curriculum: CurriculumDraftContent | null;
+  progress: {
+    stage: string;
+    completed_semesters: number;
+    total_semesters: number;
+    current_semester: number | null;
+    message: string;
+  } | null;
   failure_reason: string | null;
   created_at: string;
   updated_at: string;
