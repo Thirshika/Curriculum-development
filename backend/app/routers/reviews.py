@@ -393,9 +393,7 @@ def submit_review_decision(
         ReviewComment.assignment_id == assignment.id,
         ReviewComment.is_submitted.is_(True),
     ).all()
-    if payload.decision == "revision_requested" and not submitted_comments:
-        raise HTTPException(status_code=422, detail="Submit at least one comment before requesting revisions.")
-    if payload.decision == "reviewer_recommended" and any(comment.status != "resolved" for comment in submitted_comments):
+    if payload.decision == "approved" and any(comment.status != "resolved" for comment in submitted_comments):
         raise HTTPException(status_code=409, detail="Resolve all submitted comments before approving this curriculum.")
 
     assignment.status = payload.decision
@@ -427,47 +425,9 @@ def set_final_approval(
     db: DbSession,
     admin: User = Depends(require_role(UserRole.ADMIN)),
 ) -> FinalApprovalResponse:
-    assignment = get_assignment(db, assignment_id, admin)
-    if assignment.status not in {"reviewer_recommended", "reviewer_rejected", "revision_requested"}:
-        raise HTTPException(
-            status_code=409,
-            detail="Final approval or rejection requires a submitted reviewer recommendation, rejection, or revision request.",
-        )
-    if payload.decision == "approved":
-        unresolved = db.query(ReviewComment.id).filter(
-            ReviewComment.assignment_id == assignment.id,
-            ReviewComment.is_submitted.is_(True),
-            ReviewComment.status != "resolved",
-        ).first()
-        if unresolved is not None:
-            raise HTTPException(status_code=409, detail="Resolve all submitted reviewer comments before final approval.")
-
-    previous_status = assignment.status
-    assignment.status = payload.decision
-    add_history(
-        db,
-        assignment,
-        admin,
-        "final_approved" if payload.decision == "approved" else "final_rejected",
-        {"previous_status": previous_status, "reason": payload.reason},
-    )
-    notify_user(
-        db,
-        assignment.reviewer_id,
-        assignment,
-        "Final curriculum decision recorded",
-        (
-            f"The platform administrator gave final approval to {assignment.curriculum.title} "
-            f"(version {assignment.version.version_number})."
-            if payload.decision == "approved"
-            else f"The platform administrator rejected {assignment.curriculum.title}: {payload.reason}"
-        ),
-    )
-    db.commit()
-    return FinalApprovalResponse(
-        assignment=assignment_response(assignment),
-        decision=payload.decision,
-        reason=payload.reason,
+    raise HTTPException(
+        status_code=410,
+        detail="Final administrator approval is disabled. Reviewers approve or reject curricula directly.",
     )
 
 

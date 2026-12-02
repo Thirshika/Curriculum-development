@@ -5,7 +5,7 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
@@ -728,6 +728,41 @@ class CourseLibrarySave(BaseModel):
         return self
 
 
+class CourseDetailsImportPaper(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    semester: int | None = Field(default=None, ge=1, le=24)
+    paper_code: str | None = Field(default=None, min_length=2, max_length=32)
+    paper_title: str | None = Field(default=None, min_length=2, max_length=200)
+    paper_type: str | None = Field(default=None, min_length=2, max_length=80)
+    category: str | None = Field(default=None, min_length=2, max_length=100)
+    lecture_hours: Decimal | None = Field(default=None, ge=0, le=1000, max_digits=6, decimal_places=2)
+    tutorial_hours: Decimal | None = Field(default=None, ge=0, le=1000, max_digits=6, decimal_places=2)
+    practical_hours: Decimal | None = Field(default=None, ge=0, le=1000, max_digits=6, decimal_places=2)
+    internal_marks: Decimal | None = Field(default=None, ge=0, le=10000, max_digits=8, decimal_places=2)
+    external_marks: Decimal | None = Field(default=None, ge=0, le=10000, max_digits=8, decimal_places=2)
+    credits: Decimal | None = Field(default=None, ge=0, le=1000, max_digits=8, decimal_places=2)
+
+
+class CourseDetailsImportDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    course_name: str | None = Field(default=None, min_length=2, max_length=240)
+    course_code: str | None = Field(default=None, min_length=2, max_length=32)
+    course_level: str | None = Field(default=None, min_length=2, max_length=30)
+    faculty_school: str | None = Field(default=None, min_length=2, max_length=200)
+    course_type: str | None = Field(default=None, min_length=2, max_length=80)
+    department: str | None = Field(default=None, min_length=2, max_length=200)
+    programme_code: str | None = Field(default=None, min_length=2, max_length=32)
+    description: str | None = Field(default=None, min_length=2, max_length=10000)
+    regulation_year: str | None = Field(default=None, min_length=2, max_length=20)
+    academic_year: str | None = Field(default=None, min_length=2, max_length=20)
+    effective_from: date | None = None
+    effective_until: date | None = None
+    objectives: list[str] = Field(default_factory=list, max_length=100)
+    papers: list[CourseDetailsImportPaper] = Field(default_factory=list, max_length=500)
+
+
 class CourseLibraryPaperResponse(BaseModel):
     id: uuid.UUID
     semester: int
@@ -804,6 +839,26 @@ class CurriculumUnit(StructuredSchema):
     topics: list[str] = Field(min_length=1, max_length=20)
 
 
+class CurriculumDocumentBlock(StructuredSchema):
+    title: str = Field(min_length=2, max_length=160)
+    content: str = Field(default="", max_length=12_000)
+    items: list[str] = Field(default_factory=list, max_length=80)
+    table_headers: list[str] = Field(default_factory=list, max_length=20)
+    table_rows: list[list[str]] = Field(default_factory=list, max_length=150)
+
+    @model_validator(mode="after")
+    def validate_table_shape(self):
+        if self.table_rows and not self.table_headers:
+            raise ValueError("Custom document tables must define their column headings.")
+        if any(len(row) != len(self.table_headers) for row in self.table_rows):
+            raise ValueError("Custom document table rows must match the column headings.")
+        return self
+
+
+class CurriculumDocumentSection(CurriculumDocumentBlock):
+    subsections: list[CurriculumDocumentBlock] = Field(default_factory=list, max_length=40)
+
+
 class CurriculumCourseOutcome(StructuredSchema):
     code: str = Field(min_length=2, max_length=24)
     statement: str = Field(min_length=10, max_length=1000)
@@ -813,6 +868,7 @@ class CurriculumCourse(StructuredSchema):
     course_code: str = Field(min_length=2, max_length=32)
     title: str = Field(min_length=2, max_length=200)
     category: str = Field(min_length=2, max_length=100)
+    origin: Literal["course_library", "ai_generated"] | None = None
     credits: Decimal = Field(gt=0, le=Decimal("1000"), max_digits=8, decimal_places=2)
     lecture_hours: Decimal | None = Field(default=None, ge=0, max_digits=6, decimal_places=2)
     tutorial_hours: Decimal | None = Field(default=None, ge=0, max_digits=6, decimal_places=2)
@@ -824,6 +880,7 @@ class CurriculumCourse(StructuredSchema):
     teaching_methods: list[str] = Field(min_length=1, max_length=20)
     assessment_methods: list[str] = Field(min_length=1, max_length=20)
     learning_resources: list[str] = Field(min_length=1, max_length=30)
+    syllabus_sections: list[CurriculumDocumentBlock] = Field(default_factory=list, max_length=40)
 
 
 class CurriculumSemester(StructuredSchema):
@@ -846,6 +903,7 @@ class GeneratedCurriculumContent(StructuredSchema):
     semesters: list[CurriculumSemester] = Field(min_length=1, max_length=24)
     co_po_mapping: list[CurriculumOutcomeMapping] = Field(min_length=1, max_length=10_000)
     co_pso_mapping: list[CurriculumOutcomeMapping] = Field(min_length=1, max_length=10_000)
+    document_sections: list[CurriculumDocumentSection] = Field(default_factory=list, max_length=100)
 
 class SemesterCreditDistribution(StructuredSchema):
     semester_number: int = Field(ge=1, le=24)
@@ -864,6 +922,19 @@ class CurriculumGenerationProgress(BaseModel):
     total_semesters: int = Field(ge=1, le=24)
     current_semester: int | None = Field(default=None, ge=1, le=24)
     message: str
+    streamed_text: str | None = None
+
+
+class CurriculumGenerationPreview(BaseModel):
+    programme_overview: str = ""
+    programme_educational_objectives: list[str] = Field(default_factory=list)
+    programme_outcomes: list[CurriculumOutcome] = Field(default_factory=list)
+    programme_specific_outcomes: list[CurriculumOutcome] = Field(default_factory=list)
+    semesters: list[CurriculumSemester] = Field(default_factory=list)
+    co_po_mapping: list[CurriculumOutcomeMapping] = Field(default_factory=list)
+    co_pso_mapping: list[CurriculumOutcomeMapping] = Field(default_factory=list)
+    credit_distribution: list[SemesterCreditDistribution] = Field(default_factory=list)
+    document_sections: list[CurriculumDocumentSection] = Field(default_factory=list)
 
 
 class CurriculumGenerationResponse(BaseModel):
@@ -872,10 +943,43 @@ class CurriculumGenerationResponse(BaseModel):
     status: str
     model: str
     curriculum: CurriculumDraftContent | None
+    sample_structure: dict | None = None
+    warnings: list[str] = Field(default_factory=list)
+    partial_curriculum: CurriculumGenerationPreview | None = None
     progress: CurriculumGenerationProgress | None = None
     failure_reason: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class CurriculumGenerationChangeRequest(BaseModel):
+    instruction: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("instruction", mode="before")
+    @classmethod
+    def strip_instruction(cls, value: str) -> str:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("instruction")
+    @classmethod
+    def require_instruction(cls, value: str) -> str:
+        if not value:
+            raise ValueError("Enter a curriculum change.")
+        return value
+
+
+class CurriculumEditOperation(BaseModel):
+    op: Literal["add", "replace", "remove"]
+    path: str = Field(min_length=1, max_length=300)
+    value: Any = None
+
+    @model_validator(mode="after")
+    def validate_value_presence(self):
+        if self.op in {"add", "replace"} and self.value is None:
+            raise ValueError("Add and replace operations must include a value.")
+        if self.op == "remove" and self.value is not None:
+            raise ValueError("Remove operations cannot include a value.")
+        return self
 
 
 class CurriculumChatMessage(BaseModel):
@@ -1085,7 +1189,7 @@ class ReviewCommentStatusUpdate(BaseModel):
 
 
 class ReviewDecisionRequest(BaseModel):
-    decision: Literal["revision_requested", "reviewer_recommended", "reviewer_rejected"]
+    decision: Literal["approved", "rejected"]
     message: str | None = Field(default=None, max_length=2000)
 
     @field_validator("message")
@@ -1095,7 +1199,7 @@ class ReviewDecisionRequest(BaseModel):
 
     @model_validator(mode="after")
     def require_rejection_reason(self):
-        if self.decision == "reviewer_rejected" and not self.message:
+        if self.decision == "rejected" and not self.message:
             raise ValueError("Provide a reason when rejecting a curriculum.")
         return self
 

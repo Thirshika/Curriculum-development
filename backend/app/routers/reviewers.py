@@ -1,6 +1,7 @@
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import Response
 from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
@@ -154,6 +155,30 @@ def update_reviewer(
         raise HTTPException(status_code=409, detail="A user with this email already exists") from exc
     db.refresh(reviewer)
     return reviewer_response(reviewer)
+
+
+@router.delete("/{reviewer_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_reviewer(
+    reviewer_id: uuid.UUID,
+    db: DbSession,
+    _admin: User = Depends(require_role(UserRole.ADMIN)),
+) -> Response:
+    reviewer = db.query(User).filter(
+        User.id == reviewer_id,
+        User.role == UserRole.REVIEWER,
+    ).first()
+    if reviewer is None:
+        raise HTTPException(status_code=404, detail="Reviewer not found")
+    db.delete(reviewer)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="This reviewer has assignments or review history and cannot be deleted. Deactivate the account instead.",
+        ) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/{reviewer_id}/reset-password", response_model=ReviewerResponse)

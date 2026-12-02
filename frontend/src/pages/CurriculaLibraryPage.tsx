@@ -1,13 +1,16 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import axios from "axios";
-import { Archive, Download, FileText, History, LoaderCircle, Search, Send, ShieldCheck, X } from "lucide-react";
+import { Archive, Download, FileText, History, LoaderCircle, Search, Send, ShieldCheck, Trash2, X } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import api from "../api/client";
 import PortalLayout from "../components/PortalLayout";
 import type { CurriculumDraftContent, CurriculumLibraryItem, CurriculumVersion, ReviewerAccount, University } from "../types";
 
 function getErrorMessage(error: unknown) {
-  if (axios.isAxiosError(error)) return error.response?.data?.detail ?? "The request could not be completed.";
+  if (axios.isAxiosError(error)) {
+    const detail = error.response?.data?.detail;
+    return typeof detail === "string" ? detail : "The request could not be completed.";
+  }
   if (error instanceof SyntaxError) return "The curriculum editor contains invalid JSON.";
   return "The request could not be completed.";
 }
@@ -33,6 +36,10 @@ export default function CurriculaLibraryPage() {
   const [title, setTitle] = useState("");
   const [editor, setEditor] = useState("");
   const [viewedVersion, setViewedVersion] = useState<CurriculumVersion | null>(null);
+  const [detailMode, setDetailMode] = useState<"preview" | "edit">("preview");
+  const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null);
+  const [pdfPreviewLoading, setPdfPreviewLoading] = useState(false);
+  const [pdfPreviewError, setPdfPreviewError] = useState("");
   const [searchText, setSearchText] = useState("");
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
@@ -42,6 +49,8 @@ export default function CurriculaLibraryPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const selectedId = selected?.id;
+  const viewedVersionNumber = viewedVersion?.version_number;
 
   const loadLibrary = useCallback(async () => {
     setLoading(true);
@@ -71,6 +80,44 @@ export default function CurriculaLibraryPage() {
     if (item && selected?.id !== item.id) void selectCurriculum(item);
   }, [curricula, searchParams, selected?.id]);
   useEffect(() => {
+    if (!selectedId || viewedVersionNumber === undefined) {
+      setPdfPreviewUrl(null);
+      setPdfPreviewLoading(false);
+      setPdfPreviewError("");
+      return;
+    }
+
+    const controller = new AbortController();
+    let active = true;
+    let objectUrl: string | null = null;
+    setPdfPreviewUrl(null);
+    setPdfPreviewLoading(true);
+    setPdfPreviewError("");
+    api.get<Blob>(`/curricula/${selectedId}/versions/${viewedVersionNumber}/export`, {
+      params: { format: "pdf" },
+      responseType: "blob",
+      signal: controller.signal,
+    })
+      .then(({ data }) => {
+        if (!active) return;
+        objectUrl = URL.createObjectURL(data);
+        setPdfPreviewUrl(objectUrl);
+      })
+      .catch((reason: unknown) => {
+        if (!active || axios.isCancel(reason)) return;
+        setPdfPreviewError(getErrorMessage(reason));
+      })
+      .finally(() => {
+        if (active) setPdfPreviewLoading(false);
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [selectedId, viewedVersionNumber]);
+  useEffect(() => {
     api.get<University[]>("/universities", { params: { limit: 100 } })
       .then(({ data }) => setUniversities(data))
       .catch((reason: unknown) => setError(getErrorMessage(reason)));
@@ -81,6 +128,9 @@ export default function CurriculaLibraryPage() {
     setTitle(item.title);
     setViewedVersion(item.current_version);
     setEditor(JSON.stringify(item.current_version.content, null, 2));
+    setDetailMode("preview");
+    setReviewers([]);
+    setReviewerId("");
     setError("");
     try {
       const [versionResponse, reviewerResponse] = await Promise.all([
@@ -88,19 +138,14 @@ export default function CurriculaLibraryPage() {
         api.get<ReviewerAccount[]>("/reviewers", { params: { limit: 100 } }),
       ]);
       setVersions(versionResponse.data);
-      const assigned = reviewerResponse.data.find((reviewer) =>
+      const eligibleReviewers = reviewerResponse.data.filter((reviewer) =>
         reviewer.university_id === item.university_id &&
         reviewer.college_id === item.college_id &&
         reviewer.is_active &&
         !reviewer.must_change_password,
       );
-      setReviewers(reviewerResponse.data.filter((reviewer) =>
-        reviewer.university_id === item.university_id &&
-        reviewer.college_id === item.college_id &&
-        reviewer.is_active &&
-        !reviewer.must_change_password,
-      ));
-      setReviewerId(assigned?.id ?? "");
+      setReviewers(reviewerResponse.data);
+      setReviewerId(eligibleReviewers[0]?.id ?? "");
     } catch (reason) {
       setError(getErrorMessage(reason));
     }
@@ -109,6 +154,7 @@ export default function CurriculaLibraryPage() {
   function chooseVersion(version: CurriculumVersion) {
     setViewedVersion(version);
     setEditor(JSON.stringify(version.content, null, 2));
+    setDetailMode("preview");
   }
 
   async function saveVersion(event: FormEvent<HTMLFormElement>) {
@@ -124,6 +170,7 @@ export default function CurriculaLibraryPage() {
       setTitle(data.title);
       setViewedVersion(data.current_version);
       setEditor(JSON.stringify(data.current_version.content, null, 2));
+      setDetailMode("preview");
       setNotice(`Saved as version ${data.current_version_number}. Previous versions remain available in history.`);
       await loadLibrary();
       const { data: history } = await api.get<CurriculumVersion[]>(`/curricula/${selected.id}/versions`);
@@ -197,10 +244,40 @@ export default function CurriculaLibraryPage() {
     }
   }
 
+  async function deleteDraft(item: CurriculumLibraryItem) {
+    if (item.status !== "draft" || busy) return;
+    if (!window.confirm(`Permanently delete the draft "${item.title}" and all its saved versions? This cannot be undone.`)) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await api.delete(`/curricula/${item.id}`);
+      setCurricula((current) => current.filter((curriculum) => curriculum.id !== item.id));
+      if (selected?.id === item.id) {
+        setSelected(null);
+        setVersions([]);
+        setViewedVersion(null);
+        setEditor("");
+      }
+      setNotice(`Draft "${item.title}" was permanently deleted.`);
+    } catch (reason) {
+      setError(getErrorMessage(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function submitSearch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setSearch(searchText.trim());
   }
+
+  const eligibleReviewers = reviewers.filter((reviewer) =>
+    reviewer.university_id === selected?.university_id &&
+    reviewer.college_id === selected?.college_id &&
+    reviewer.is_active &&
+    !reviewer.must_change_password,
+  );
 
   return <PortalLayout role="admin">
     <div>
@@ -224,11 +301,26 @@ export default function CurriculaLibraryPage() {
         <div className="mt-4 space-y-2">
           {loading && <p className="py-8 text-center text-sm text-slate-400">Loading library…</p>}
           {!loading && curricula.length === 0 && <p className="py-8 text-center text-sm text-slate-500">No curricula found. Add a completed generation draft to the library first.</p>}
-          {curricula.map((item) => <button key={item.id} onClick={() => void selectCurriculum(item)} className={`w-full rounded-xl border p-3 text-left transition ${selected?.id === item.id ? "border-blue-200 bg-blue-50" : "border-slate-100 hover:bg-slate-50"}`}>
-            <div className="flex items-start justify-between gap-2"><span className="text-sm font-semibold text-slate-800">{item.title}</span><span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${item.status === "published" ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-600"}`}>{item.status}</span></div>
-            <p className="mt-1 text-xs text-slate-500">{item.university_name} · {item.programme_name} · {item.academic_year}</p>
-            <p className="mt-1 text-[11px] text-slate-400">Version {item.current_version_number}</p>
-          </button>)}
+          {curricula.map((item) => <div key={item.id} className={`rounded-xl border transition ${selected?.id === item.id ? "border-blue-200 bg-blue-50" : "border-slate-100 hover:bg-slate-50"}`}>
+            <div className="flex items-start justify-between gap-2 p-3">
+              <button type="button" onClick={() => void selectCurriculum(item)} className="min-w-0 flex-1 text-left">
+                <span className="block text-sm font-semibold text-slate-800">{item.title}</span>
+                <p className="mt-1 text-xs text-slate-500">{item.university_name} · {item.programme_name} · {item.academic_year}</p>
+                <p className="mt-1 text-[11px] text-slate-400">Version {item.current_version_number}</p>
+              </button>
+              <div className="flex shrink-0 items-center gap-1">
+                <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${item.status === "published" ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-600"}`}>{item.status}</span>
+                {item.status === "draft" && <button
+                  type="button"
+                  onClick={() => void deleteDraft(item)}
+                  disabled={busy}
+                  aria-label={`Delete draft ${item.title}`}
+                  title="Delete draft"
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px] font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50"
+                ><Trash2 size={13} />Delete</button>}
+              </div>
+            </div>
+          </div>)}
         </div>
       </section>
 
@@ -243,23 +335,48 @@ export default function CurriculaLibraryPage() {
         </div>
         <div className="mt-4 flex flex-wrap items-center gap-2 border-b border-slate-100 pb-4">
           <History size={15} className="text-slate-400" />
-          {versions.map((version) => <button key={version.id} onClick={() => chooseVersion(version)} className="rounded-md bg-slate-100 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-blue-50">v{version.version_number}</button>)}
+          {versions.map((version) => <button key={version.id} aria-pressed={viewedVersion?.id === version.id} onClick={() => chooseVersion(version)} className={`rounded-md px-2 py-1 text-[11px] font-semibold ${viewedVersion?.id === version.id ? "bg-blue-100 text-blue-800" : "bg-slate-100 text-slate-600 hover:bg-blue-50"}`}>v{version.version_number}</button>)}
         </div>
-        {selected.status !== "archived" && <form onSubmit={saveVersion} className="mt-4">
-          <label className="text-xs font-semibold text-slate-700">Curriculum name<input className="form-input mt-2" required minLength={2} maxLength={240} value={title} onChange={(event) => setTitle(event.target.value)} /></label>
-          <label className="text-xs font-semibold text-slate-700">Current curriculum JSON (saving creates a version)
+        <div className="mt-4 flex items-center justify-between gap-3">
+          <h3 className="text-sm font-bold text-ink">{detailMode === "preview" ? "PDF preview" : "Edit curriculum"}</h3>
+          {selected.status !== "archived" && <button type="button" onClick={() => setDetailMode((mode) => mode === "preview" ? "edit" : "preview")} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+            {detailMode === "preview" ? "Edit JSON" : "View PDF"}
+          </button>}
+        </div>
+        {detailMode === "preview" ? <div className="mt-3">
+          {pdfPreviewLoading && <div role="status" className="grid min-h-[520px] place-items-center rounded-xl border border-slate-200 bg-slate-50 text-sm text-slate-500"><span className="inline-flex items-center gap-2"><LoaderCircle size={16} className="animate-spin" />Preparing version {viewedVersion?.version_number} PDF…</span></div>}
+          {pdfPreviewError && <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">Could not load the PDF preview: {pdfPreviewError}</div>}
+          {pdfPreviewUrl && <iframe
+            key={`${selected.id}-${viewedVersion?.version_number}`}
+            title={`${selected.title} version ${viewedVersion?.version_number} PDF preview`}
+            src={pdfPreviewUrl}
+            className="mt-3 h-[75vh] min-h-[520px] w-full rounded-xl border border-slate-200 bg-slate-100"
+          />}
+        </div> : selected.status !== "archived" && <form onSubmit={saveVersion} className="mt-3 space-y-3">
+          <label className="block text-xs font-semibold text-slate-700">Curriculum name<input className="form-input mt-2" required minLength={2} maxLength={240} value={title} onChange={(event) => setTitle(event.target.value)} /></label>
+          <label className="block text-xs font-semibold text-slate-700">Curriculum JSON (saving creates a version)
             <textarea className="form-input mt-2 min-h-[420px] font-mono text-xs leading-5" spellCheck={false} value={editor} onChange={(event) => setEditor(event.target.value)} />
           </label>
-          <div className="mt-3 flex justify-end"><button disabled={busy} className="rounded-lg bg-navy px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">Save new version</button></div>
+          <div className="flex justify-end"><button disabled={busy} className="rounded-lg bg-navy px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">Save new version</button></div>
         </form>}
         {selected.status !== "archived" && <form onSubmit={publish} className="mt-5 rounded-xl border border-blue-100 bg-blue-50/60 p-4">
           <h3 className="flex items-center gap-2 text-sm font-bold text-ink"><ShieldCheck size={16} />Publish to university reviewer</h3>
           <p className="mt-1 text-xs leading-5 text-slate-600">Only reviewers assigned to {selected.university_name} are eligible. Publishing does not approve the curriculum.</p>
           <div className="mt-3 grid gap-3 sm:grid-cols-2">
-            <label className="text-xs font-medium text-slate-700">Assigned reviewer<select className="form-input mt-1.5" required value={reviewerId} onChange={(event) => setReviewerId(event.target.value)}><option value="">Select reviewer</option>{reviewers.map((reviewer) => <option key={reviewer.id} value={reviewer.id}>{reviewer.full_name} · {reviewer.college_name ?? "University-wide"} · {reviewer.email}</option>)}</select></label>
+            <label className="text-xs font-medium text-slate-700">Assigned reviewer<select className="form-input mt-1.5" required value={reviewerId} onChange={(event) => setReviewerId(event.target.value)}><option value="">Select reviewer</option>{reviewers.map((reviewer) => {
+              const unavailable = reviewer.university_id !== selected.university_id ||
+                reviewer.college_id !== selected.college_id ||
+                !reviewer.is_active ||
+                reviewer.must_change_password;
+              return <option key={reviewer.id} value={reviewer.id} disabled={unavailable}>
+                {reviewer.full_name} · {reviewer.university_name}
+              </option>;
+            })}</select></label>
             <label className="text-xs font-medium text-slate-700">Review deadline (optional)<input className="form-input mt-1.5" type="date" value={deadline} onChange={(event) => setDeadline(event.target.value)} /></label>
           </div>
-          {reviewers.length === 0 && <p className="mt-2 text-xs text-amber-800">An active reviewer with a completed first sign-in password change is required before publishing.</p>}
+          {reviewers.length === 0
+            ? <p className="mt-2 text-xs text-amber-800">No reviewer accounts are registered. Create one in Reviewer Management.</p>
+            : eligibleReviewers.length === 0 && <p className="mt-2 text-xs text-amber-800">Reviewer Management accounts are listed above. Accounts from another university or college, inactive accounts, or accounts that still require a password change cannot receive this curriculum.</p>}
           <button disabled={busy || !reviewerId} className="mt-3 inline-flex items-center gap-2 rounded-lg bg-navy px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"><Send size={14} />Publish version {selected.current_version_number}</button>
         </form>}
         {selected.status === "published" && <p className="mt-3 flex items-center gap-2 text-xs text-emerald-700"><Archive size={14} />Latest version has been published.</p>}

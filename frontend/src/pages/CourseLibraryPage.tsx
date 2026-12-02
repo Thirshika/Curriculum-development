@@ -4,6 +4,7 @@ import {
   BookOpen,
   Calendar,
   Check,
+  ClipboardPaste,
   ChevronDown,
   Eye,
   FileCheck2,
@@ -17,6 +18,7 @@ import {
   Settings,
   Sparkles,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import axios from "axios";
@@ -25,6 +27,7 @@ import PortalLayout from "../components/PortalLayout";
 import type {
   CourseCatalogueRow,
   CourseCreditDefault,
+  CourseDetailsImportDraft,
   CourseLibraryDetail,
   CourseLibraryPaper,
   Programme,
@@ -242,6 +245,12 @@ export default function CourseLibraryPage() {
   const [search, setSearch] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [detailsImportOpen, setDetailsImportOpen] = useState(false);
+  const [detailsImportMode, setDetailsImportMode] = useState<"paste" | "file">("paste");
+  const [detailsImportText, setDetailsImportText] = useState("");
+  const [detailsImportFile, setDetailsImportFile] = useState<File | null>(null);
+  const [detailsImportBusy, setDetailsImportBusy] = useState(false);
+  const [detailsImportError, setDetailsImportError] = useState("");
 
   const activeUniversities = useMemo(
     () => universities.filter((u) => u.status === "active"),
@@ -481,6 +490,151 @@ export default function CourseLibraryPage() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
+  async function importCourseDetails() {
+    setDetailsImportError("");
+    const courseLevels = ["UG", "PG", "Diploma", "Certificate", "Doctoral", "Other"];
+    const courseTypes = ["Regular", "Honors", "Self-Financed", "Distance", "Online", "Part-time"];
+    const selectedProgrammeLevel = courseLevels.find(
+      (value) => value.toLowerCase() === selectedProgramme?.level.toLowerCase(),
+    ) || "";
+    const defaultCourseLevel = selectedProgrammeLevel || "UG";
+    if (detailsImportMode === "paste" && !detailsImportText.trim()) {
+      setDetailsImportError("Paste the course details you want to import.");
+      return;
+    }
+    if (detailsImportMode === "file" && !detailsImportFile) {
+      setDetailsImportError("Choose a PDF, Word, text, or JSON file.");
+      return;
+    }
+    if (
+      detailsImportMode === "file" &&
+      detailsImportFile &&
+      detailsImportFile.size > 10 * 1024 * 1024
+    ) {
+      setDetailsImportError("Course-details files are limited to 10 MB.");
+      return;
+    }
+    if (detailsImportMode === "paste" && detailsImportText.length > 30_000) {
+      setDetailsImportError("Pasted course details are limited to 30,000 characters.");
+      return;
+    }
+    const hasCurrentCourseData = Boolean(
+      form.course_name.trim() !== (selectedProgramme?.name ?? "") ||
+      form.course_code.trim() ||
+      form.course_level !== defaultCourseLevel ||
+      form.course_type !== "Regular" ||
+      form.programme_code.trim() ||
+      form.faculty_school.trim() ||
+      form.department.trim() ||
+      form.description.trim() ||
+      form.regulation_year.trim() ||
+      form.academic_year.trim() ||
+      form.effective_from ||
+      form.effective_until ||
+      form.status !== "draft" ||
+      form.objectives.some((objective) => objective.trim()) ||
+      papers.length > 0
+    );
+    if (
+      hasCurrentCourseData &&
+      !window.confirm("Importing these details will replace the current unsaved course data. Continue?")
+    ) return;
+
+    setDetailsImportBusy(true);
+    try {
+      const payload = new FormData();
+      if (detailsImportMode === "file" && detailsImportFile) {
+        payload.append("file", detailsImportFile);
+      } else {
+        payload.append("pasted_text", detailsImportText);
+      }
+      const { data } = await api.post<CourseDetailsImportDraft>(
+        "/courses/library/parse-details",
+        payload,
+        { headers: { "Content-Type": "multipart/form-data" } },
+      );
+      const importedType = courseTypes.find(
+        (value) => value.toLowerCase() === data.course_type?.trim().toLowerCase(),
+      ) || data.course_type?.trim() || "";
+      const importedLevel = courseLevels.find(
+        (value) => value.toLowerCase() === data.course_level?.trim().toLowerCase(),
+      ) || data.course_level?.trim() || "";
+      setForm((current) => ({
+        ...initialBlankForm(),
+        university_id: current.university_id,
+        programme_id: current.programme_id,
+        programme_code: data.programme_code?.trim().toUpperCase() || current.programme_code,
+        course_name: data.course_name?.trim() || selectedProgramme?.name || "",
+        course_code: data.course_code?.trim().toUpperCase() || "",
+        course_level: importedLevel || selectedProgrammeLevel,
+        course_type: importedType,
+        faculty_school: data.faculty_school?.trim() || "",
+        department: data.department?.trim() || "",
+        description: data.description?.trim() || "",
+        regulation_year: data.regulation_year?.trim() || "",
+        academic_year: data.academic_year?.trim() || selectedProgramme?.academic_year || "",
+        effective_from: data.effective_from || "",
+        effective_until: data.effective_until || "",
+        objectives: data.objectives.map((objective) => objective.trim()).filter(Boolean),
+        status: "draft",
+      }));
+      const importedPapers: PaperDraft[] = data.papers.map((paper) => {
+        const semester = paper.semester ?? activeSemester;
+        const internalMarks = paper.internal_marks ?? "";
+        const externalMarks = paper.external_marks ?? "";
+        const importedCategory = paper.category?.trim() || "";
+        const categoryRule = importedCategory
+          ? getSemesterCategoryAllocation(importedCategory, semester)
+          : null;
+        const totalMarks = internalMarks !== "" && externalMarks !== ""
+          ? String(Number(internalMarks) + Number(externalMarks))
+          : "";
+        return {
+          ...blankPaper(semester),
+          paper_code: paper.paper_code?.trim().toUpperCase() || "",
+          paper_title: paper.paper_title?.trim() || "",
+          paper_type: paper.paper_type?.trim() || "",
+          category: categoryRule?.hasRule ? categoryRule.categoryDisplay : importedCategory,
+          lecture_hours: paper.lecture_hours ?? "",
+          tutorial_hours: paper.tutorial_hours ?? "",
+          practical_hours: paper.practical_hours ?? "",
+          internal_marks: internalMarks,
+          external_marks: externalMarks,
+          total_marks: totalMarks,
+          credits: paper.credits ?? "",
+        };
+      });
+      setPapers(importedPapers);
+      const papersWithoutSemester = data.papers.filter((paper) => paper.semester === null).length;
+      const firstImportedSemester = importedPapers.find(
+        (paper) => paper.semester <= semesterCount,
+      )?.semester;
+      setActiveSemester(
+        papersWithoutSemester ? activeSemester : firstImportedSemester ?? 1,
+      );
+      setActiveTab("designer");
+      setDetailsImportOpen(false);
+      setDetailsImportText("");
+      setDetailsImportFile(null);
+      setNotice(
+        papersWithoutSemester
+          ? `Course details loaded into the designer. Missing details are left blank and selected programme details are retained. ${papersWithoutSemester} paper(s) did not specify a semester and are temporarily shown in Semester ${activeSemester}; review and move them before saving.`
+          : "Course details loaded into the designer. Missing details are left blank; selected programme details are retained. Review all fields before saving.",
+      );
+      setError("");
+      const outOfRangeSemester = importedPapers.find((paper) => paper.semester > semesterCount)?.semester;
+      if (outOfRangeSemester) {
+        setError(
+          `Imported papers include semester ${outOfRangeSemester}, beyond the selected programme's ${semesterCount} semesters. Select the correct programme and re-import before saving.`,
+        );
+      }
+    } catch (reason) {
+      setDetailsImportError(errorMessage(reason));
+    } finally {
+      setDetailsImportBusy(false);
+    }
+  }
+
   async function startEdit(row: CourseCatalogueRow) {
     setActiveTab("designer");
     setPreview(null);
@@ -562,17 +716,21 @@ export default function CourseLibraryPage() {
     event.preventDefault();
     const validatedPaper: PaperDraft = {
       ...paperForm,
-      semester: activeSemester,
       total_marks: String(
         (Number(paperForm.internal_marks) || 0) + (Number(paperForm.external_marks) || 0)
       ),
     };
 
     if (editingPaperIndex !== null && editingPaperIndex >= 0) {
+      const previousPaper = papers[editingPaperIndex];
       setPapers((current) =>
         current.map((item, idx) => (idx === editingPaperIndex ? validatedPaper : item))
       );
-      setNotice(`Paper ${validatedPaper.paper_code} updated.`);
+      setNotice(
+        previousPaper.semester !== validatedPaper.semester
+          ? `Paper ${validatedPaper.paper_code} moved to Semester ${validatedPaper.semester}.`
+          : `Paper ${validatedPaper.paper_code} updated.`,
+      );
     } else {
       setPapers((current) => [...current, validatedPaper]);
       setNotice(`Paper ${validatedPaper.paper_code} added to Semester ${activeSemester}.`);
@@ -904,6 +1062,17 @@ export default function CourseLibraryPage() {
 
             <button
               type="button"
+              onClick={() => {
+                setDetailsImportError("");
+                setDetailsImportOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-4 py-2 text-xs font-bold text-[#164a9f] hover:bg-blue-100 transition"
+            >
+              <Upload size={15} />
+              Import Details
+            </button>
+            <button
+              type="button"
               onClick={startCreate}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[#164a9f] px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-[#103b83] transition"
             >
@@ -1045,6 +1214,11 @@ export default function CourseLibraryPage() {
                           onChange={(e) => setFormField("course_level", e.target.value)}
                           className={`${inputClass} appearance-none pr-8 font-medium`}
                         >
+                          <option value="">Select Course Level</option>
+                          {!["UG", "PG", "Diploma", "Certificate", "Doctoral", "Other"].includes(form.course_level) &&
+                            form.course_level && (
+                              <option value={form.course_level}>{form.course_level} (Imported)</option>
+                            )}
                           <option value="UG">UG</option>
                           <option value="PG">PG</option>
                           <option value="Diploma">Diploma</option>
@@ -1125,6 +1299,11 @@ export default function CourseLibraryPage() {
                           onChange={(e) => setFormField("course_type", e.target.value)}
                           className={`${inputClass} appearance-none pr-8 font-medium`}
                         >
+                          <option value="">Select Course Type</option>
+                          {!["Regular", "Honors", "Self-Financed", "Distance", "Online", "Part-time"].includes(form.course_type) &&
+                            form.course_type && (
+                              <option value={form.course_type}>{form.course_type} (Imported)</option>
+                            )}
                           <option value="Regular">Regular</option>
                           <option value="Honors">Honors</option>
                           <option value="Self-Financed">Self-Financed</option>
@@ -1231,6 +1410,11 @@ export default function CourseLibraryPage() {
                           onChange={(e) => setFormField("regulation_year", e.target.value)}
                           className={`${inputClass} appearance-none pr-8 font-medium`}
                         >
+                          <option value="">Select Year</option>
+                          {!["2026", "2025", "2024", "2023", "2022", "2021"].includes(form.regulation_year) &&
+                            form.regulation_year && (
+                              <option value={form.regulation_year}>{form.regulation_year} (Imported)</option>
+                            )}
                           <option value="2026">2026</option>
                           <option value="2025">2025</option>
                           <option value="2024">2024</option>
@@ -1882,6 +2066,148 @@ export default function CourseLibraryPage() {
           </section>
         )}
 
+        {/* ===================== MODAL: IMPORT COURSE DETAILS ===================== */}
+        {detailsImportOpen && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Import course details"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+          >
+            <div className="w-full max-w-2xl rounded-2xl bg-white shadow-2xl">
+              <div className="flex items-start justify-between border-b border-slate-100 px-5 py-4">
+                <div>
+                  <h2 className="text-lg font-bold text-[#102b5b]">Import Course Details</h2>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Paste AI-generated course details or upload a course document.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={detailsImportBusy}
+                  onClick={() => setDetailsImportOpen(false)}
+                  aria-label="Close import dialog"
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 disabled:opacity-50"
+                >
+                  <X size={17} />
+                </button>
+              </div>
+
+              <div className="space-y-4 p-5">
+                <div className="inline-flex rounded-xl bg-slate-100 p-1 text-xs font-semibold text-slate-600">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDetailsImportMode("paste");
+                      setDetailsImportError("");
+                    }}
+                    className={`rounded-lg px-3 py-1.5 transition ${
+                      detailsImportMode === "paste" ? "bg-white text-[#164a9f] shadow-xs" : "hover:text-slate-900"
+                    }`}
+                  >
+                    <ClipboardPaste size={13} className="mr-1.5 inline" />
+                    Paste details
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDetailsImportMode("file");
+                      setDetailsImportError("");
+                    }}
+                    className={`rounded-lg px-3 py-1.5 transition ${
+                      detailsImportMode === "file" ? "bg-white text-[#164a9f] shadow-xs" : "hover:text-slate-900"
+                    }`}
+                  >
+                    <Upload size={13} className="mr-1.5 inline" />
+                    Upload file
+                  </button>
+                </div>
+
+                {detailsImportMode === "paste" ? (
+                  <div>
+                    <label htmlFor="course-details-paste" className="mb-1.5 block text-xs font-semibold text-slate-700">
+                      Course information
+                    </label>
+                    <textarea
+                      id="course-details-paste"
+                      value={detailsImportText}
+                      onChange={(event) => {
+                        setDetailsImportText(event.target.value);
+                        setDetailsImportError("");
+                      }}
+                      rows={10}
+                      maxLength={30_000}
+                      placeholder={"Paste course information here, for example:\nCourse code: ...\nCourse title: ...\nSemester 1: ..."}
+                      className={`${inputClass} resize-y font-mono text-xs`}
+                    />
+                    <p className="mt-1 text-right text-[11px] text-slate-400">
+                      {detailsImportText.length.toLocaleString()} / 30,000 characters
+                    </p>
+                  </div>
+                ) : (
+                  <div>
+                    <label htmlFor="course-details-file" className="mb-1.5 block text-xs font-semibold text-slate-700">
+                      Course details file
+                    </label>
+                    <input
+                      id="course-details-file"
+                      type="file"
+                      accept=".pdf,.docx,.txt,.json,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,application/json"
+                      onChange={(event) => {
+                        setDetailsImportFile(event.target.files?.[0] ?? null);
+                        setDetailsImportError("");
+                      }}
+                      className={`${inputClass} file:mr-3 file:rounded-lg file:border-0 file:bg-blue-50 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-[#164a9f]`}
+                    />
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      PDF, DOCX, TXT, or JSON · maximum 10 MB
+                    </p>
+                  </div>
+                )}
+
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-3 text-xs leading-relaxed text-amber-900">
+                  Imported information is only a draft. Review every field and paper in the Course Designer; nothing is saved to the Course Library until you choose Save.
+                </div>
+
+                {detailsImportError && (
+                  <p role="alert" className="text-xs font-medium text-rose-700">
+                    {detailsImportError}
+                  </p>
+                )}
+
+                <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
+                  <button
+                    type="button"
+                    disabled={detailsImportBusy}
+                    onClick={() => setDetailsImportOpen(false)}
+                    className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={detailsImportBusy}
+                    onClick={() => void importCourseDetails()}
+                    className="inline-flex items-center gap-2 rounded-xl bg-[#103b83] px-4 py-2 text-xs font-bold text-white hover:bg-[#0c2f68] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {detailsImportBusy ? (
+                      <>
+                        <RotateCcw size={14} className="animate-spin" />
+                        Extracting…
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles size={14} />
+                        Extract Details
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* ===================== MODAL: ADD / EDIT PAPER ===================== */}
         {paperModalOpen && (
           <div
@@ -1906,7 +2232,23 @@ export default function CourseLibraryPage() {
               </div>
 
               <form onSubmit={savePaperModal} className="mt-4 space-y-3.5 text-xs">
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div>
+                    <label className="font-semibold text-slate-700">Semester</label>
+                    <select
+                      value={paperForm.semester}
+                      onChange={(e) =>
+                        setPaperForm((paper) => ({ ...paper, semester: Number(e.target.value) }))
+                      }
+                      className={`${inputClass} !py-2`}
+                    >
+                      {Array.from({ length: semesterCount }, (_, index) => index + 1).map((semester) => (
+                        <option key={semester} value={semester}>
+                          Semester {semester}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                   <div>
                     <label className="font-semibold text-slate-700">
                       Paper Code <span className="text-rose-500">*</span>
@@ -1950,6 +2292,11 @@ export default function CourseLibraryPage() {
                       }
                       className={`${inputClass} !py-2`}
                     >
+                      <option value="">Select Paper Type</option>
+                      {!["Core", "Elective", "Theory", "Practical", "Project", "Seminar", "Internship"].includes(paperForm.paper_type) &&
+                        paperForm.paper_type && (
+                          <option value={paperForm.paper_type}>{paperForm.paper_type} (Imported)</option>
+                        )}
                       <option value="Core">Core</option>
                       <option value="Elective">Elective</option>
                       <option value="Theory">Theory</option>
@@ -1975,6 +2322,10 @@ export default function CourseLibraryPage() {
                         className={`${inputClass} !py-2 font-medium appearance-none pr-8`}
                       >
                         <option value="">Select Category</option>
+                        {!SEMESTER_DISTRIBUTION_RULES.some((rule) => rule.category === paperForm.category) &&
+                          paperForm.category && (
+                            <option value={paperForm.category}>{paperForm.category} (Imported)</option>
+                          )}
                         {SEMESTER_DISTRIBUTION_RULES.map((rule) => (
                           <option key={rule.category} value={rule.category}>
                             {rule.category}

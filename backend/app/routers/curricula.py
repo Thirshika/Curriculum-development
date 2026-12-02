@@ -119,6 +119,11 @@ def export_response(
     file_format: Literal["docx", "pdf"],
 ) -> Response:
     programme = item.programme
+    sample_structure = (
+        version.content.get("_sample_structure")
+        if isinstance(version.content, dict)
+        else None
+    )
     details = {
         "title": item.title,
         "university": programme.university.name,
@@ -126,6 +131,11 @@ def export_response(
         "academic_year": programme.academic_year,
         "version_number": version.version_number,
         "content": version.content,
+        "sample_structure": sample_structure,
+        "template_style": (
+            version.content.get("_template_style")
+            or (sample_structure.get("template_style") if isinstance(sample_structure, dict) else None)
+        ),
     }
     if file_format == "docx":
         content = render_curriculum_docx(**details)
@@ -271,12 +281,16 @@ def update_curriculum(
             validate_curriculum(generated, semester_count=item.programme.semester_count)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        updated_content = CurriculumDraftContent.model_validate(response_content(generated))
+        updated_content = CurriculumDraftContent.model_validate(response_content(generated)).model_dump(mode="json")
+        if isinstance(version.content, dict):
+            for metadata_key in ("_sample_structure", "_generated_illustrations", "_template_style"):
+                if version.content.get(metadata_key):
+                    updated_content[metadata_key] = version.content[metadata_key]
         new_version_number = item.current_version_number + 1
         item.versions.append(
             CurriculumVersion(
                 version_number=new_version_number,
-                content=updated_content.model_dump(mode="json"),
+                content=updated_content,
                 regulatory_references=[],
                 validation_status="not_run",
                 validation_checks=[],
@@ -396,6 +410,35 @@ def archive_curriculum(
     item.status = "archived"
     db.commit()
     return library_response(load_item(db, curriculum_id))
+
+
+@router.delete("/{curriculum_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_draft_curriculum(
+    curriculum_id: uuid.UUID,
+    db: DbSession,
+    _admin: AdminUser,
+) -> Response:
+    item = load_item(db, curriculum_id)
+    if item.status != "draft":
+        raise HTTPException(status_code=409, detail="Only draft curricula can be deleted.")
+    has_assignments = db.query(CurriculumAssignment.id).filter(
+        CurriculumAssignment.curriculum_id == item.id
+    ).first()
+    if has_assignments:
+        raise HTTPException(
+            status_code=409,
+            detail="This draft has reviewer assignments and cannot be deleted. Archive it instead.",
+        )
+    db.delete(item)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="This curriculum is referenced by review history and cannot be deleted.",
+        ) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/reviewer/assignments", response_model=list[CurriculumAssignmentResponse])

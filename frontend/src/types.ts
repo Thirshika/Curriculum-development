@@ -255,6 +255,37 @@ export interface CourseLibraryDetail extends CourseCatalogueRow {
   papers: CourseLibraryPaper[];
 }
 
+export interface CourseDetailsImportPaper {
+  semester: number | null;
+  paper_code: string | null;
+  paper_title: string | null;
+  paper_type: string | null;
+  category: string | null;
+  lecture_hours: string | null;
+  tutorial_hours: string | null;
+  practical_hours: string | null;
+  internal_marks: string | null;
+  external_marks: string | null;
+  credits: string | null;
+}
+
+export interface CourseDetailsImportDraft {
+  course_name: string | null;
+  course_code: string | null;
+  course_level: string | null;
+  faculty_school: string | null;
+  course_type: string | null;
+  department: string | null;
+  programme_code: string | null;
+  description: string | null;
+  regulation_year: string | null;
+  academic_year: string | null;
+  effective_from: string | null;
+  effective_until: string | null;
+  objectives: string[];
+  papers: CourseDetailsImportPaper[];
+}
+
 export interface CourseCreditDefault {
   category: string;
   default_credits: string | null;
@@ -296,10 +327,20 @@ export interface CurriculumUnit {
   topics: string[];
 }
 
+export interface CurriculumDocumentBlock {
+  title: string;
+  content: string;
+  items: string[];
+  table_headers: string[];
+  table_rows: string[][];
+  subsections?: CurriculumDocumentBlock[];
+}
+
 export interface CurriculumCourse {
   course_code: string;
   title: string;
   category: string;
+  origin?: "course_library" | "ai_generated" | null;
   credits: string;
   lecture_hours: string | null;
   tutorial_hours: string | null;
@@ -311,6 +352,7 @@ export interface CurriculumCourse {
   teaching_methods: string[];
   assessment_methods: string[];
   learning_resources: string[];
+  syllabus_sections: CurriculumDocumentBlock[];
 }
 
 export interface CurriculumSemester {
@@ -339,6 +381,19 @@ export interface CurriculumDraftContent {
   co_po_mapping: CurriculumOutcomeMapping[];
   co_pso_mapping: CurriculumOutcomeMapping[];
   credit_distribution: SemesterCreditDistribution[];
+  document_sections: CurriculumDocumentBlock[];
+}
+
+export type CurriculumGenerationPreview = Partial<CurriculumDraftContent>;
+export interface CurriculumSampleStructure {
+  document_title: string;
+  section_order: string[];
+  section_hierarchy: { title: string; level: number; parent_title: string; page_number: number | null }[];
+  semester_table_columns: string[];
+  syllabus_sections: string[];
+  formatting_requirements: string[];
+  academic_reference: string[];
+  template_style?: Record<string, number | string>;
 }
 
 export interface CurriculumGeneration {
@@ -347,12 +402,16 @@ export interface CurriculumGeneration {
   status: "generating" | "completed" | "failed";
   model: string;
   curriculum: CurriculumDraftContent | null;
+  sample_structure: CurriculumSampleStructure | null;
+  warnings: string[];
+  partial_curriculum: CurriculumGenerationPreview | null;
   progress: {
     stage: string;
     completed_semesters: number;
     total_semesters: number;
     current_semester: number | null;
     message: string;
+    streamed_text?: string | null;
   } | null;
   failure_reason: string | null;
   created_at: string;

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="180" viewBox="0 0 240 180" fill="none">
+  <rect width="240" height="180" rx="14" fill="#ECEDEF"/>
+  <rect x="49" y="10" width="142" height="160" rx="4" fill="white" stroke="#D1D5DB"/>
+  <rect x="64" y="24" width="34" height="3" rx="1.5" fill="#4B5563"/>
+  <rect x="64" y="37" width="108" height="7" rx="2" fill="#222222"/>
+  <rect x="64" y="49" width="71" height="3" rx="1.5" fill="#9CA3AF"/>
+  <path d="M64 61h108" stroke="#6B7280"/>
+  <rect x="64" y="70" width="108" height="5" rx="2.5" fill="#374151"/>
+  <rect x="64" y="81" width="108" height="26" rx="2" fill="#FAFAFA" stroke="#D1D5DB"/>
+  <path d="M64 88h108M91 81v26M118 81v26M145 81v26M64 97h108" stroke="#D1D5DB"/>
+  <rect x="65" y="82" width="106" height="6" fill="#343A40"/>
+  <rect x="64" y="115" width="99" height="3" rx="1.5" fill="#D1D5DB"/>
+  <rect x="64" y="122" width="108" height="3" rx="1.5" fill="#D1D5DB"/>
+  <rect x="64" y="129" width="84" height="3" rx="1.5" fill="#D1D5DB"/>
+  <rect x="64" y="141" width="108" height="1" fill="#9CA3AF"/>
+  <rect x="64" y="148" width="66" height="3" rx="1.5" fill="#9CA3AF"/>
+  <rect x="64" y="161" width="108" height="2" fill="#9CA3AF"/>
+</svg>

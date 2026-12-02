@@ -3,6 +3,7 @@ import base64
 import json
 from decimal import Decimal
 from io import BytesIO
+from types import SimpleNamespace
 
 import pytest
 import pymupdf
@@ -15,7 +16,9 @@ from sqlalchemy.pool import StaticPool
 from app.database import Base, get_db
 from app.config import settings
 from app.main import app
-from app.models import University, User, UserRole
+from app.models import CurriculumGenerationJob, University, User, UserRole
+from app.routers import courses as courses_router
+from app.schemas import CourseDetailsImportDraft
 from app.security import hash_password
 
 
@@ -381,6 +384,93 @@ def test_course_library_rejects_papers_outside_programme_semesters(client):
     assert response.status_code == 422
 
 
+def test_course_library_details_import_parses_structured_json(client):
+    headers = admin_headers(client)
+    source = {
+        "course_name": "Applied Biology",
+        "course_code": "BIO-2026",
+        "papers": [
+            {
+                "semester": 1,
+                "paper_code": "BIO101",
+                "paper_title": "Cell Biology",
+                "paper_type": "Theory",
+                "category": "Core (CC)",
+                "lecture_hours": 3,
+                "tutorial_hours": 1,
+                "practical_hours": 0,
+                "internal_marks": 25,
+                "external_marks": 75,
+                "credits": 4,
+            }
+        ],
+    }
+
+    response = client.post(
+        "/api/courses/library/parse-details",
+        headers=headers,
+        files={"pasted_text": (None, json.dumps(source))},
+    )
+
+    assert response.status_code == 200
+    draft = response.json()
+    assert draft["course_name"] == "Applied Biology"
+    assert draft["course_code"] == "BIO-2026"
+    assert draft["papers"][0]["paper_code"] == "BIO101"
+    assert draft["papers"][0]["semester"] == 1
+
+
+@pytest.mark.parametrize("source_kind", ["pasted_text", "file"])
+def test_course_library_details_import_extracts_text_sources(
+    client,
+    monkeypatch,
+    source_kind,
+):
+    headers = admin_headers(client)
+    source_text = "Bachelor of Applied Science course details"
+    parsed = CourseDetailsImportDraft(
+        course_name="Applied Science",
+        course_code="BAS-2026",
+        papers=[
+            {
+                "semester": 1,
+                "paper_code": "BAS101",
+                "paper_title": "Foundations",
+                "paper_type": "Theory",
+                "category": "Core (CC)",
+                "credits": "4",
+            }
+        ],
+    )
+    received = {}
+
+    async def fake_parse_course_library_details(*, model, source_text):
+        received["model"] = model
+        received["source_text"] = source_text
+        return parsed
+
+    monkeypatch.setattr(
+        courses_router,
+        "parse_course_library_details",
+        fake_parse_course_library_details,
+    )
+    if source_kind == "pasted_text":
+        upload = {"pasted_text": (None, source_text)}
+    else:
+        upload = {"file": ("course.txt", source_text.encode("utf-8"), "text/plain")}
+
+    response = client.post(
+        "/api/courses/library/parse-details",
+        headers=headers,
+        files=upload,
+    )
+
+    assert response.status_code == 200
+    assert received["source_text"] == source_text
+    assert response.json()["course_code"] == "BAS-2026"
+    assert response.json()["papers"][0]["credits"] == "4"
+
+
 def admin_headers(client):
     login = client.post(
         "/api/auth/login",
@@ -633,7 +723,14 @@ def test_reviewer_provisioning_one_per_university_and_password_reset(client):
     reviewer = created.json()
     assert reviewer["must_change_password"] is False
     assert reviewer["username"] == "XYZ001"
+    assert "password" not in reviewer
     assert "temporary_password" not in reviewer
+    assert "xyz-reviewer-password" not in created.text
+
+    reviewer_list = client.get("/api/reviewers", headers=headers)
+    assert reviewer_list.status_code == 200
+    assert all("password" not in item for item in reviewer_list.json())
+    assert "xyz-reviewer-password" not in reviewer_list.text
 
     duplicate = client.post(
         "/api/reviewers",
@@ -672,6 +769,7 @@ def test_reviewer_provisioning_one_per_university_and_password_reset(client):
     assert reset.status_code == 200
     assert reset.json()["must_change_password"] is False
     assert "password" not in reset.json()
+    assert "xyz-reviewer-reset-password" not in reset.text
     invalid_reset = client.post(
         f"/api/reviewers/{reviewer_id}/reset-password",
         headers=headers,
@@ -689,6 +787,24 @@ def test_reviewer_provisioning_one_per_university_and_password_reset(client):
     )
     assert new_password_login.status_code == 200
     assert new_password_login.json()["user"]["must_change_password"] is False
+    deleted = client.delete(f"/api/reviewers/{reviewer_id}", headers=headers)
+    assert deleted.status_code == 204
+    assert client.get(
+        "/api/reviewers",
+        headers=headers,
+        params={"search": "xyz-reviewer@example.com"},
+    ).json() == []
+    replacement = client.post(
+        "/api/reviewers",
+        headers=headers,
+        json={
+            "university_id": university["id"],
+            "full_name": "Replacement XYZ Reviewer",
+            "email": "replacement-reviewer@example.com",
+            "password": "replacement-reviewer-password",
+        },
+    )
+    assert replacement.status_code == 201, replacement.text
 
 
 def test_reviewer_cannot_manage_universities_or_reviewer_accounts(client):
@@ -699,6 +815,10 @@ def test_reviewer_cannot_manage_universities_or_reviewer_accounts(client):
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
     assert client.get("/api/universities", headers=headers).status_code == 403
     assert client.get("/api/reviewers", headers=headers).status_code == 403
+    assert client.delete(
+        f"/api/reviewers/{login.json()['user']['id']}",
+        headers=headers,
+    ).status_code == 403
     assert client.post(
         "/api/universities",
         headers=headers,
@@ -1254,34 +1374,6 @@ def test_curriculum_generation_processes_every_semester_and_splits_truncated_bat
             "prerequisites": [],
             "learning_resources": [],
         },
-        {
-            "course_code": "TEST102",
-            "title": "Academic Writing",
-            "category": "Core",
-            "semester": 1,
-            "credits": "2",
-            "lecture_hours": "0",
-            "tutorial_hours": "0",
-            "practical_hours": "2",
-            "description": "",
-            "objectives": [],
-            "prerequisites": [],
-            "learning_resources": [],
-        },
-        {
-            "course_code": "TEST201",
-            "title": "Research Methods",
-            "category": "Major",
-            "semester": 2,
-            "credits": "4",
-            "lecture_hours": "2",
-            "tutorial_hours": "1",
-            "practical_hours": "1",
-            "description": "",
-            "objectives": [],
-            "prerequisites": [],
-            "learning_resources": [],
-        },
     ]
 
     def candidate_response(payload, finish_reason="STOP"):
@@ -1332,12 +1424,19 @@ def test_curriculum_generation_processes_every_semester_and_splits_truncated_bat
                     "semester_table_columns": ["Course Code", "L-T-P", "Credits"],
                     "syllabus_sections": ["Objectives", "Unit-wise contents", "References"],
                     "formatting_requirements": ["Use numbered units."],
+                    "academic_reference": [
+                        "The sample progresses from foundational concepts to applied laboratory work and uses numbered syllabus units."
+                    ],
                 }))
             if "Create the programme overview" in system_prompt:
                 assert user_prompt["programme"]["programme_name"] == "Test programme"
-                assert len(user_prompt["course_library_index"]) == 3
+                assert len(user_prompt["course_library_index"]) == 1
+                assert user_prompt["additional_preferences"] == "Emphasize practical learning."
                 assert user_prompt["sample_structure"]["semester_table_columns"] == [
                     "Course Code", "L-T-P", "Credits",
+                ]
+                assert user_prompt["sample_academic_reference"] == [
+                    "The sample progresses from foundational concepts to applied laboratory work and uses numbered syllabus units."
                 ]
                 return FakeResponse(candidate_response({
                     "programme_overview": "A complete two-semester programme for the structured generation test.",
@@ -1349,7 +1448,55 @@ def test_curriculum_generation_processes_every_semester_and_splits_truncated_bat
                         {"semester_number": 2, "title": "Applied study"},
                     ],
                 }))
+            if "Generate 3 to 8 distinct proposed courses" in system_prompt:
+                assert user_prompt["semester_number"] == 2
+                assert user_prompt["additional_preferences"] == "Emphasize practical learning."
+                assert user_prompt["sample_academic_reference"] == [
+                    "The sample progresses from foundational concepts to applied laboratory work and uses numbered syllabus units."
+                ]
+                assert "test101" in user_prompt["course_codes_already_used"]
+                return FakeResponse(candidate_response({
+                    "courses": [
+                        {
+                            "course_code": "TEST201",
+                            "title": "Research Methods",
+                            "category": "Major",
+                            "credits": "4",
+                            "lecture_hours": "2",
+                            "tutorial_hours": "1",
+                            "practical_hours": "1",
+                            "description": "An introduction to research methods.",
+                            "objectives": ["Apply introductory research methods."],
+                        },
+                        {
+                            "course_code": "TEST202",
+                            "title": "Data Analysis",
+                            "category": "Major",
+                            "credits": "3",
+                            "lecture_hours": "2",
+                            "tutorial_hours": "0",
+                            "practical_hours": "1",
+                            "description": "An introduction to academic data analysis.",
+                            "objectives": ["Use core data analysis methods."],
+                        },
+                        {
+                            "course_code": "TEST203",
+                            "title": "Research Communication",
+                            "category": "Skill-Based",
+                            "credits": "2",
+                            "lecture_hours": "1",
+                            "tutorial_hours": "1",
+                            "practical_hours": "0",
+                            "description": "An introduction to communicating research.",
+                            "objectives": ["Present research findings clearly."],
+                        },
+                    ],
+                }))
             if "Generate detailed, editable syllabus drafts" in system_prompt:
+                assert user_prompt["additional_preferences"] == "Emphasize practical learning."
+                assert user_prompt["sample_academic_reference"] == [
+                    "The sample progresses from foundational concepts to applied laboratory work and uses numbered syllabus units."
+                ]
                 batch = user_prompt["authoritative_courses"]
                 if len(batch) > 1 and not self.truncated_group:
                     self.truncated_group = True
@@ -1406,15 +1553,18 @@ def test_curriculum_generation_processes_every_semester_and_splits_truncated_bat
             course_library=course_library,
             credit_table=None,
             sample_curriculum="[Page 1]\nReference PDF format with semester tables.",
+            generation_preferences=" Emphasize practical learning. ",
             on_progress=progress_events.append,
         )
     )
 
     assert [semester.semester_number for semester in result.semesters] == [1, 2]
     assert [[course.course_code for course in semester.courses] for semester in result.semesters] == [
-        ["TEST101", "TEST102"],
-        ["TEST201"],
+        ["TEST101"],
+        ["TEST201", "TEST202", "TEST203"],
     ]
+    assert [course.origin for course in result.semesters[0].courses] == ["course_library"]
+    assert [course.origin for course in result.semesters[1].courses] == ["ai_generated"] * 3
     first_course = result.semesters[0].courses[0]
     assert first_course.description == "An existing Course Library description."
     assert first_course.learning_objectives == ["Use the stored course objective."]
@@ -1434,6 +1584,59 @@ def test_curriculum_generation_processes_every_semester_and_splits_truncated_bat
     assert [len(event["partial_curriculum"]["semesters"]) for event in saved_semester_progress] == [1, 2]
     assert max(FakeAsyncClient.request_budgets) == 60_000
     assert all(0 < budget <= 60_000 for budget in FakeAsyncClient.request_budgets)
+
+
+def test_validate_course_library_allows_ai_courses_only_in_empty_semesters():
+    from types import SimpleNamespace
+
+    from app.routers.ai_generation import validate_course_library
+
+    library_course = {
+        "course_code": "LIB101",
+        "title": "Library course",
+        "category": "Core",
+        "semester": 1,
+        "credits": "3",
+        "lecture_hours": "3",
+        "tutorial_hours": "0",
+        "practical_hours": "0",
+    }
+    library_entry = SimpleNamespace(
+        course_code="LIB101",
+        title="Library course",
+        category="Core",
+        credits=Decimal("3"),
+        lecture_hours=Decimal("3"),
+        tutorial_hours=Decimal("0"),
+        practical_hours=Decimal("0"),
+        origin="course_library",
+    )
+    proposed_entry = SimpleNamespace(
+        course_code="AI201",
+        title="Proposed course",
+        category="Major",
+        credits=Decimal("4"),
+        lecture_hours=Decimal("2"),
+        tutorial_hours=Decimal("1"),
+        practical_hours=Decimal("1"),
+        origin="ai_generated",
+    )
+
+    validate_course_library(
+        SimpleNamespace(semesters=[
+            SimpleNamespace(semester_number=1, courses=[library_entry]),
+            SimpleNamespace(semester_number=2, courses=[proposed_entry]),
+        ]),
+        [library_course],
+    )
+
+    with pytest.raises(ValueError, match="only fill empty semesters"):
+        validate_course_library(
+            SimpleNamespace(semesters=[
+                SimpleNamespace(semester_number=1, courses=[library_entry, proposed_entry]),
+            ]),
+            [library_course],
+        )
 
 
 def test_curriculum_generation_rejects_incomplete_structured_output(monkeypatch):
@@ -2210,6 +2413,367 @@ def test_credit_extraction_reads_minimum_requirement_tables_and_continuation_pag
     assert major_limit["maximum_source"] is None
 
 
+def test_complete_curriculum_source_preferences(client, monkeypatch):
+    headers = admin_headers(client)
+    university = client.get("/api/universities", headers=headers).json()[0]
+    programme = client.post(
+        "/api/programmes",
+        headers=headers,
+        json={
+            "university_id": university["id"],
+            "name": "Source Preference Programme",
+            "degree_type": "B.Sc.",
+            "level": "ug",
+            "duration_years": 1,
+            "semester_count": 2,
+            "academic_year": "2027-2028",
+        },
+    ).json()
+    saved_courses = client.put(
+        f"/api/courses/library/{programme['id']}",
+        headers=headers,
+        json={
+            "course_name": "Source Preference Programme",
+            "course_code": "SPP-2027",
+            "faculty_school": "Science",
+            "department": "Science",
+            "description": "Test course source preferences.",
+            "regulation_year": "2027",
+            "academic_year": "2027-2028",
+            "status": "active",
+            "papers": [{
+                "semester": 1,
+                "paper_code": "SPP101",
+                "paper_title": "Foundations",
+                "paper_type": "Theory",
+                "category": "Core",
+                "lecture_hours": 3,
+                "tutorial_hours": 0,
+                "practical_hours": 0,
+                "internal_marks": 20,
+                "external_marks": 80,
+                "credits": 3,
+            }],
+        },
+    )
+    assert saved_courses.status_code == 200
+    generation_sources = []
+    saved_preferences = []
+    saved_template_ids = []
+    saved_template_heading_colors = []
+
+    def inspect_generation(job_id, database_bind):
+        with sessionmaker(bind=database_bind)() as db:
+            job = db.get(CurriculumGenerationJob, job_id)
+            state = job.curriculum["_generation_state"]
+            generation_sources.append(state["course_library"])
+            saved_preferences.append(state["generation_preferences"])
+            saved_template_ids.append(state["template_id"])
+            saved_template_heading_colors.append(state["template_style"]["heading_color"])
+
+    monkeypatch.setattr(settings, "gemini_api_key", "test-api-key")
+    monkeypatch.setattr("app.routers.ai_generation._run_generation_job", inspect_generation)
+
+    library_only = client.post(
+        f"/api/ai-generation/programmes/{programme['id']}",
+        headers=headers,
+        files={"source_preference": (None, "library_only")},
+    )
+    assert library_only.status_code == 409
+    assert "Missing semesters: 2" in library_only.json()["detail"]
+
+    oversized_preferences = client.post(
+        f"/api/ai-generation/programmes/{programme['id']}",
+        headers=headers,
+        files={"generation_preferences": (None, "x" * 2001)},
+    )
+    assert oversized_preferences.status_code == 422
+    invalid_template = client.post(
+        f"/api/ai-generation/programmes/{programme['id']}",
+        headers=headers,
+        files={"template_id": (None, "unrecognized")},
+    )
+    assert invalid_template.status_code == 422
+
+    library_with_ai = client.post(
+        f"/api/ai-generation/programmes/{programme['id']}",
+        headers=headers,
+        files={
+            "source_preference": (None, "library_with_ai"),
+            "generation_preferences": (None, " Prioritize practical laboratory learning. "),
+            "template_id": (None, "minimal"),
+        },
+    )
+    ai_only = client.post(
+        f"/api/ai-generation/programmes/{programme['id']}",
+        headers=headers,
+        files={"source_preference": (None, "ai_only")},
+    )
+    assert library_with_ai.status_code == 201, library_with_ai.text
+    assert ai_only.status_code == 201, ai_only.text
+    assert [course["course_code"] for course in generation_sources[0]] == ["SPP101"]
+    assert generation_sources[1] == []
+    assert saved_preferences == ["Prioritize practical laboratory learning.", None]
+    assert saved_template_ids == ["minimal", "classic"]
+    assert saved_template_heading_colors == ["222222", "1f3864"]
+
+    ai_programme = client.post(
+        "/api/programmes",
+        headers=headers,
+        json={
+            "university_id": university["id"],
+            "name": "AI-only Source Programme",
+            "degree_type": "B.Sc.",
+            "level": "ug",
+            "duration_years": 1,
+            "semester_count": 1,
+            "academic_year": "2027-2028",
+        },
+    ).json()
+    ai_without_library = client.post(
+        f"/api/ai-generation/programmes/{ai_programme['id']}",
+        headers=headers,
+        files={"source_preference": (None, "ai_only")},
+    )
+    assert ai_without_library.status_code == 201, ai_without_library.text
+    assert generation_sources[2] == []
+
+
+def test_curriculum_generation_stream_includes_incremental_preview(client, monkeypatch):
+    headers = admin_headers(client)
+    university = client.get("/api/universities", headers=headers).json()[0]
+    programme = client.post(
+        "/api/programmes",
+        headers=headers,
+        json={
+            "university_id": university["id"],
+            "name": "Streaming Preview Programme",
+            "degree_type": "B.Sc.",
+            "level": "ug",
+            "duration_years": 1,
+            "semester_count": 1,
+            "academic_year": "2027-2028",
+        },
+    ).json()
+
+    def finish_with_partial_preview(job_id, database_bind):
+        with sessionmaker(bind=database_bind)() as db:
+            job = db.get(CurriculumGenerationJob, job_id)
+            job.status = "failed"
+            job.failure_reason = "Test generation stopped."
+            job.curriculum = {
+                "_progress": {
+                    "stage": "generating_semesters",
+                    "completed_semesters": 1,
+                    "total_semesters": 1,
+                    "current_semester": None,
+                    "message": "Semester 1 of 1 saved.",
+                },
+                "_partial_curriculum": {
+                    "programme_overview": "A live preview of the generated programme.",
+                    "semesters": [],
+                },
+            }
+            db.commit()
+
+    monkeypatch.setattr(settings, "gemini_api_key", "test-api-key")
+    monkeypatch.setattr("app.routers.ai_generation._run_generation_job", finish_with_partial_preview)
+    created = client.post(
+        f"/api/ai-generation/programmes/{programme['id']}",
+        headers=headers,
+        files={"source_preference": (None, "ai_only")},
+    )
+    assert created.status_code == 201, created.text
+
+    streamed = client.get(f"/api/ai-generation/{created.json()['id']}/stream", headers=headers)
+    assert streamed.status_code == 200
+    assert streamed.headers["content-type"].startswith("text/event-stream")
+    event = json.loads(streamed.text.split("data: ", 1)[1].splitlines()[0])
+    assert event["type"] == "snapshot"
+    assert event["generation"]["status"] == "failed"
+    assert event["generation"]["partial_curriculum"]["programme_overview"] == (
+        "A live preview of the generated programme."
+    )
+
+
+def test_illustration_quota_failure_preserves_completed_curriculum(client, monkeypatch):
+    from fastapi import HTTPException
+    from app.schemas import GeneratedCurriculumContent
+
+    headers = admin_headers(client)
+    university = client.get("/api/universities", headers=headers).json()[0]
+    programme = client.post(
+        "/api/programmes",
+        headers=headers,
+        json={
+            "university_id": university["id"],
+            "name": "Image Quota Resilience Programme",
+            "degree_type": "B.Sc.",
+            "level": "ug",
+            "duration_years": 1,
+            "semester_count": 1,
+            "academic_year": "2027-2028",
+        },
+    ).json()
+    generated = GeneratedCurriculumContent.model_validate({
+        "programme_overview": "A complete programme overview for the image-quota test.",
+        "programme_educational_objectives": ["Prepare learners for advanced academic study."],
+        "programme_outcomes": [{"code": "PO1", "statement": "Apply foundational academic knowledge."}],
+        "programme_specific_outcomes": [{"code": "PSO1", "statement": "Apply subject-specific methods."}],
+        "semesters": [{
+            "semester_number": 1,
+            "title": "Foundations",
+            "courses": [{
+                "course_code": "IMG101",
+                "title": "Academic Foundations",
+                "category": "Core",
+                "origin": "ai_generated",
+                "credits": 3,
+                "lecture_hours": 3,
+                "tutorial_hours": 0,
+                "practical_hours": 0,
+                "description": "An introduction to academic foundations.",
+                "learning_objectives": ["Explain foundational concepts."],
+                "course_outcomes": [{"code": "CO1", "statement": "Explain foundational academic concepts."}],
+                "units": [{"unit_number": 1, "title": "Foundations", "topics": ["Core concepts"]}],
+                "teaching_methods": ["Seminar"],
+                "assessment_methods": ["Written examination"],
+                "learning_resources": ["Verified course text"],
+            }],
+        }],
+        "co_po_mapping": [{"course_code": "IMG101", "course_outcome_code": "CO1", "programme_outcome_codes": ["PO1"]}],
+        "co_pso_mapping": [{"course_code": "IMG101", "course_outcome_code": "CO1", "programme_outcome_codes": ["PSO1"]}],
+    })
+
+    async def generate_curriculum(**_kwargs):
+        return generated
+
+    async def generate_illustrations(**_kwargs):
+        raise HTTPException(status_code=429, detail="Image generation quota exceeded.")
+
+    monkeypatch.setattr(settings, "gemini_api_key", "test-api-key")
+    monkeypatch.setattr("app.routers.ai_generation.generate_curriculum_with_gemini", generate_curriculum)
+    monkeypatch.setattr("app.routers.ai_generation.generate_curriculum_illustrations", generate_illustrations)
+
+    response = client.post(
+        f"/api/ai-generation/programmes/{programme['id']}",
+        headers=headers,
+        files={"source_preference": (None, "ai_only")},
+    )
+
+    assert response.status_code == 201, response.text
+    result = client.get(f"/api/ai-generation/{response.json()['id']}", headers=headers).json()
+    assert result["status"] == "completed", result
+    assert result["curriculum"]["semesters"][0]["courses"][0]["course_code"] == "IMG101"
+    assert any("Image generation quota exceeded." in warning for warning in result["warnings"])
+
+
+def test_generated_curriculum_change_is_validated_and_persisted(client, monkeypatch):
+    from app.schemas import CurriculumEditOperation
+
+    headers = admin_headers(client)
+    university = client.get("/api/universities", headers=headers).json()[0]
+    programme = client.post(
+        "/api/programmes",
+        headers=headers,
+        json={
+            "university_id": university["id"],
+            "name": "Curriculum Changes Programme",
+            "degree_type": "B.Sc.",
+            "level": "ug",
+            "duration_years": 1,
+            "semester_count": 1,
+            "academic_year": "2027-2028",
+        },
+    ).json()
+
+    def finish_with_curriculum(job_id, database_bind):
+        content = {
+            "programme_overview": "A programme overview for edit persistence testing.",
+            "programme_educational_objectives": ["Build foundational knowledge."],
+            "programme_outcomes": [{"code": "PO1", "statement": "Apply foundational knowledge."}],
+            "programme_specific_outcomes": [{"code": "PSO1", "statement": "Apply subject methods."}],
+            "semesters": [{
+                "semester_number": 1,
+                "title": "Foundations",
+                "courses": [{
+                    "course_code": "TEST101",
+                    "title": "Business Basics",
+                    "category": "Core",
+                    "origin": "ai_generated",
+                    "credits": "3",
+                    "lecture_hours": "2",
+                    "tutorial_hours": "1",
+                    "practical_hours": "0",
+                    "description": "An introduction to business concepts.",
+                    "learning_objectives": ["Explain basic business concepts."],
+                    "course_outcomes": [{
+                        "code": "CO1",
+                        "statement": "Explain and apply foundational business concepts.",
+                    }],
+                    "units": [{
+                        "unit_number": 1,
+                        "title": "Introduction",
+                        "topics": ["Core concepts"],
+                    }],
+                    "teaching_methods": ["Lecture"],
+                    "assessment_methods": ["Assignment"],
+                    "learning_resources": ["Verified course material."],
+                }],
+            }],
+            "co_po_mapping": [{
+                "course_code": "TEST101",
+                "course_outcome_code": "CO1",
+                "programme_outcome_codes": ["PO1"],
+            }],
+            "co_pso_mapping": [{
+                "course_code": "TEST101",
+                "course_outcome_code": "CO1",
+                "programme_outcome_codes": ["PSO1"],
+            }],
+            "credit_distribution": [{"semester_number": 1, "credits": "3"}],
+        }
+        with sessionmaker(bind=database_bind)() as db:
+            job = db.get(CurriculumGenerationJob, job_id)
+            job.status = "completed"
+            job.curriculum = content
+            db.commit()
+
+    async def suggest_credit_change(**_kwargs):
+        return [CurriculumEditOperation(
+            op="replace",
+            path="/semesters/0/courses/0/credits",
+            value="4",
+        )]
+
+    monkeypatch.setattr(settings, "gemini_api_key", "test-api-key")
+    monkeypatch.setattr("app.routers.ai_generation._run_generation_job", finish_with_curriculum)
+    monkeypatch.setattr("app.routers.ai_generation.generate_curriculum_edit_operations", suggest_credit_change)
+    created = client.post(
+        f"/api/ai-generation/programmes/{programme['id']}",
+        headers=headers,
+        files={"source_preference": (None, "ai_only")},
+    )
+    assert created.status_code == 201, created.text
+
+    changed = client.post(
+        f"/api/ai-generation/{created.json()['id']}/changes",
+        headers=headers,
+        json={"instruction": "Change Business Basics to 4 credits."},
+    )
+    assert changed.status_code == 200, changed.text
+    curriculum = changed.json()["curriculum"]
+    assert curriculum["semesters"][0]["courses"][0]["credits"] == "4"
+    assert curriculum["semesters"][0]["courses"][0]["title"] == "Business Basics"
+    assert curriculum["credit_distribution"] == [{"semester_number": 1, "credits": "4"}]
+
+    persisted = client.get(
+        f"/api/ai-generation/{created.json()['id']}",
+        headers=headers,
+    )
+    assert persisted.json()["curriculum"] == curriculum
+
+
 def test_curriculum_library_versions_exports_and_university_scoped_publishing(client, monkeypatch):
     from io import BytesIO
 
@@ -2268,6 +2832,21 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
         "app.routers.ai_generation.extract_pdf_pages",
         lambda _content: [sample_curriculum_text],
     )
+    sample_template_style = {
+        "page_width": 600,
+        "page_height": 800,
+        "body_font": "Times New Roman",
+        "body_font_size": 12,
+        "heading_color": "1f3864",
+        "accent_color": "1f6b75",
+        "table_header_color": "1f3864",
+        "table_total_color": "c99500",
+        "rule_color": "1f6b75",
+    }
+    monkeypatch.setattr(
+        "app.routers.ai_generation.extract_curriculum_template_style",
+        lambda _content: sample_template_style,
+    )
     generated_payload = {
         "programme_overview": "A complete one-semester programme draft prepared for library review.",
         "programme_educational_objectives": ["Prepare learners for advanced academic study."],
@@ -2296,6 +2875,10 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
         "co_po_mapping": [{"course_code": "LIB101", "course_outcome_code": "CO1", "programme_outcome_codes": ["PO1"]}],
         "co_pso_mapping": [{"course_code": "LIB101", "course_outcome_code": "CO1", "programme_outcome_codes": ["PSO1"]}],
     }
+    image_document = pymupdf.open()
+    image_page = image_document.new_page(width=64, height=48)
+    encoded_illustration = base64.b64encode(image_page.get_pixmap().tobytes("png")).decode("ascii")
+    image_document.close()
 
     async def fake_gemini_generation(
         *,
@@ -2304,10 +2887,12 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
         course_library,
         credit_table,
         sample_curriculum=None,
+        generation_preferences=None,
         on_progress=None,
     ):
         assert model == "gemini-3.1-flash-lite"
         assert [course["course_code"] for course in course_library] == ["LIB101"]
+        assert generation_preferences == "Emphasize practical assessment."
         assert sample_curriculum.endswith(sample_curriculum_text)
         assert "[Page 1]" in sample_curriculum
         if on_progress:
@@ -2317,6 +2902,10 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
                 "total_semesters": 1,
                 "current_semester": None,
                 "message": "Semester 1 of 1 saved.",
+                "sample_structure": {
+                    "section_order": ["Programme Outcomes", "Programme Overview"],
+                    "syllabus_sections": ["Sample Assessment Rubric"],
+                },
                 "partial_curriculum": {
                     **generated_payload,
                     "semesters": generated_payload["semesters"],
@@ -2326,15 +2915,60 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
 
     monkeypatch.setattr("app.config.settings.gemini_api_key", "test-api-key")
     monkeypatch.setattr("app.routers.ai_generation.generate_curriculum_with_gemini", fake_gemini_generation)
+
+    async def fake_illustrations(**_kwargs):
+        return [{
+            "placement": "cover",
+            "section_key": None,
+            "course_code": None,
+            "caption": None,
+            "mime_type": "image/png",
+            "data": encoded_illustration,
+        }]
+
+    monkeypatch.setattr("app.routers.ai_generation.generate_curriculum_illustrations", fake_illustrations)
+    credit_rule_rows = [
+        {
+            "scope_type": "category",
+            "category": category,
+            "semester": None,
+            "minimum": str(minimum),
+            "maximum": None,
+        }
+        for category, minimum in (
+            ("Ability Enhancement", 8),
+            ("Major", 60),
+            ("Minor", 24),
+            ("Multidisciplinary", 9),
+            ("Skill-Based", 9),
+            ("Summer Internship", 2),
+            ("Value-Added", 6),
+        )
+    ]
+    credit_rule_rows.append({
+        "scope_type": "total",
+        "category": None,
+        "semester": None,
+        "minimum": "140",
+        "maximum": None,
+    })
+    monkeypatch.setattr(
+        "app.routers.ai_generation.get_programme_credit_table",
+        lambda *_args: SimpleNamespace(model_dump=lambda **_kwargs: {"rows": credit_rule_rows}),
+    )
     generation = client.post(
         f"/api/ai-generation/programmes/{programme['id']}",
         headers=headers,
-        files={"sample_curriculum": ("reference.pdf", b"%PDF-test", "application/pdf")},
+        files={
+            "sample_curriculum": ("reference.pdf", b"%PDF-test", "application/pdf"),
+            "generation_preferences": (None, "Emphasize practical assessment."),
+        },
     )
     assert generation.status_code == 201, generation.text
     generation_job = generation.json()
     assert "regulatory_references" not in generation_job
     assert "validation_status" not in generation_job
+    assert "credit_rule_warnings" not in generation_job
     completed_generation = client.get(
         f"/api/ai-generation/{generation_job['id']}",
         headers=headers,
@@ -2342,6 +2976,8 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
     assert completed_generation.status_code == 200, completed_generation.text
     assert completed_generation.json()["status"] == "completed"
     assert completed_generation.json()["progress"] is None
+    assert "credit_rule_warnings" not in completed_generation.json()
+    assert "_generated_illustrations" not in completed_generation.json()["curriculum"]
 
     direct_pdf = client.get(
         f"/api/ai-generation/{generation_job['id']}/export",
@@ -2355,8 +2991,18 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
     )
     assert direct_pdf.status_code == 200, direct_pdf.text
     assert direct_pdf.content.startswith(b"%PDF-")
+    with pymupdf.open(stream=direct_pdf.content, filetype="pdf") as exported_pdf:
+        assert exported_pdf[0].rect.width == 600
+        assert exported_pdf[0].rect.height == 800
+        assert exported_pdf[0].get_images()
     assert direct_docx.status_code == 200, direct_docx.text
     assert direct_docx.content.startswith(b"PK")
+    exported_docx = WordDocument(BytesIO(direct_docx.content))
+    assert len(exported_docx.inline_shapes) == 1
+    exported_text = [paragraph.text for paragraph in exported_docx.paragraphs]
+    normalized_exported_text = [text.upper() for text in exported_text]
+    assert normalized_exported_text.index("PROGRAMME OUTCOMES") < normalized_exported_text.index("PROGRAMME OVERVIEW")
+    assert any("SAMPLE ASSESSMENT RUBRIC" in text for text in normalized_exported_text)
 
     created = client.post(
         "/api/curricula",
@@ -2368,6 +3014,7 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
     assert curriculum["status"] == "draft"
     assert curriculum["current_version_number"] == 1
     assert curriculum["generation_job_id"] == generation_job["id"]
+    assert "_generated_illustrations" not in curriculum["current_version"]["content"]
     assert client.post(
         "/api/curricula",
         headers=headers,
@@ -2388,12 +3035,23 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
         assert export.content.startswith(expected_prefix)
         if file_format == "docx":
             exported_document = WordDocument(BytesIO(export.content))
-            exported_text = "\n".join(paragraph.text for paragraph in exported_document.paragraphs)
+            exported_text = "\n".join([
+                *(paragraph.text for paragraph in exported_document.paragraphs),
+                *(
+                    cell.text
+                    for table in exported_document.tables
+                    for row in table.rows
+                    for cell in row.cells
+                ),
+            ])
         else:
             with pymupdf.open(stream=export.content, filetype="pdf") as exported_document:
                 exported_text = "\n".join(page.get_text() for page in exported_document)
-        assert "Library test curriculum" in exported_text
-        assert "Foundations" in exported_text
+                assert exported_document[0].rect.width == 600
+                assert exported_document[0].rect.height == 800
+        normalized_exported_text = exported_text.replace("\xa0", " ").replace("\xad", "-")
+        assert "Library test curriculum" in normalized_exported_text
+        assert "Foundations".casefold() in normalized_exported_text.casefold()
 
     edited_content = curriculum["current_version"]["content"]
     edited_content["semesters"][0]["courses"][0]["title"] = "Updated foundations"
@@ -2404,12 +3062,45 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
     )
     assert edited.status_code == 200, edited.text
     assert edited.json()["current_version_number"] == 2
+    version_two_pdf = client.get(
+        f"/api/curricula/{curriculum['id']}/versions/2/export",
+        headers=headers,
+        params={"format": "pdf"},
+    )
+    assert version_two_pdf.status_code == 200, version_two_pdf.text
+    with pymupdf.open(stream=version_two_pdf.content, filetype="pdf") as exported_pdf:
+        assert exported_pdf[0].get_images()
     history = client.get(f"/api/curricula/{curriculum['id']}/versions", headers=headers)
     assert [version["version_number"] for version in history.json()] == [1, 2]
     assert history.json()[0]["content"]["semesters"][0]["courses"][0]["title"] == "Foundations"
     filtered = client.get("/api/curricula", headers=headers, params={"search": "Library test"})
     assert filtered.status_code == 200
     assert filtered.json()[0]["id"] == curriculum["id"]
+
+    disposable_generation = client.post(
+        f"/api/ai-generation/programmes/{programme['id']}",
+        headers=headers,
+        files={
+            "sample_curriculum": ("reference.pdf", b"%PDF-test", "application/pdf"),
+            "generation_preferences": (None, "Emphasize practical assessment."),
+        },
+    )
+    assert disposable_generation.status_code == 201, disposable_generation.text
+    disposable_curriculum = client.post(
+        "/api/curricula",
+        headers=headers,
+        json={"generation_job_id": disposable_generation.json()["id"], "title": "Disposable draft"},
+    )
+    assert disposable_curriculum.status_code == 201, disposable_curriculum.text
+    deleted_draft = client.delete(
+        f"/api/curricula/{disposable_curriculum.json()['id']}",
+        headers=headers,
+    )
+    assert deleted_draft.status_code == 204
+    assert client.get(
+        f"/api/curricula/{disposable_curriculum.json()['id']}",
+        headers=headers,
+    ).status_code == 404
 
     foreign_university = client.post(
         "/api/universities",
@@ -2449,6 +3140,13 @@ def test_curriculum_library_versions_exports_and_university_scoped_publishing(cl
         json={"reviewer_id": reviewer_login.json()["user"]["id"], "deadline": "2028-01-15"},
     )
     assert published.status_code == 201, published.text
+    assigned_reviewer_deletion = client.delete(
+        f"/api/reviewers/{reviewer_login.json()['user']['id']}",
+        headers=headers,
+    )
+    assert assigned_reviewer_deletion.status_code == 409
+    assert "review history" in assigned_reviewer_deletion.json()["detail"]
+    assert client.delete(f"/api/curricula/{curriculum['id']}", headers=headers).status_code == 409
     assignment = published.json()["assignment"]
     assert assignment["status"] == "pending"
     assert assignment["version_number"] == 2

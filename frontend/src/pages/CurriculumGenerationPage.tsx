@@ -433,10 +433,7 @@ export default function CurriculumGenerationPage() {
 
   return <PortalLayout role="admin">
     <div className="-my-6 flex h-[calc(100dvh-144px)] min-h-[420px] flex-col gap-3 md:-my-8 md:gap-4 lg:h-[calc(100dvh-92px)]">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
-        <button type="button" onClick={() => setShowCurriculumGenerator(true)} className="inline-flex items-center gap-2 rounded-lg bg-navy px-3 py-2 text-sm font-semibold text-white hover:bg-[#102f5e]">
-          <Sparkles size={15} />Generate complete curriculum
-        </button>
+      <div className="flex shrink-0 justify-end">
         <Link to="/admin/programmes" className="inline-flex items-center gap-2 text-sm font-semibold text-navy hover:underline">Programme management <ArrowUpRight size={16} /></Link>
       </div>
       <section
@@ -449,9 +446,15 @@ export default function CurriculumGenerationPage() {
             <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-indigo-100 text-navy"><GraduationCap size={24} /></span>
             <h2 className="text-sm font-bold leading-tight text-slate-900">Curriculum<br />AI Assistant</h2>
           </div>
-          <button type="button" onClick={startNewChat} disabled={chatBusy} className="inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-lg bg-navy px-3 text-sm font-semibold text-white shadow-sm transition hover:bg-[#102f5e] disabled:opacity-50">
-            <Plus size={18} />New Chat
-          </button>
+          <div className="flex shrink-0 gap-2">
+            <button type="button" onClick={startNewChat} disabled={chatBusy} className="inline-flex h-14 min-w-0 flex-[0_0_42%] items-center justify-center gap-1 whitespace-nowrap rounded-lg bg-navy px-1 text-xs font-semibold text-white shadow-sm transition hover:bg-[#102f5e] disabled:opacity-50">
+              <Plus size={17} />New Chat
+            </button>
+            <button type="button" onClick={() => setShowCurriculumGenerator(true)} aria-label="Generate complete curriculum" title="Generate complete curriculum" className="inline-flex h-14 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg bg-navy px-2 text-white shadow-sm transition hover:bg-[#102f5e]">
+              <Sparkles size={16} />
+              <span className="text-center text-[10px] font-semibold leading-tight">Generate complete curriculum</span>
+            </button>
+          </div>
           <label className="relative mt-4 block shrink-0">
             <Search size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
             <input
@@ -501,6 +504,7 @@ export default function CurriculumGenerationPage() {
           </div>
           <div className="flex shrink-0 items-center gap-1">
             <button type="button" onClick={() => setShowRecentChats(true)} aria-label="Recent chats" title="Recent chats" className={chatFullscreen ? "rounded-lg p-2 text-slate-500 hover:bg-slate-100 md:hidden" : "rounded-lg p-2 text-blue-100 hover:bg-white/15 hover:text-white"}><History size={17} /></button>
+            {chatFullscreen && <button type="button" onClick={() => setShowCurriculumGenerator(true)} aria-label="Generate complete curriculum" title="Generate complete curriculum" className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 md:hidden"><Sparkles size={18} /></button>}
             {!chatFullscreen && <button type="button" onClick={startNewChat} disabled={chatBusy} aria-label="New chat" title="New chat" className="rounded-lg p-2 text-blue-100 hover:bg-white/15 hover:text-white disabled:opacity-50"><Plus size={18} /></button>}
             {chatFullscreen && <button type="button" onClick={startNewChat} disabled={chatBusy} aria-label="New chat" title="New chat" className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 disabled:opacity-50 md:hidden"><Plus size={18} /></button>}
           </div>

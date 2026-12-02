@@ -1,5 +1,5 @@
 import { ChangeEvent, FormEvent, useEffect, useState } from "react";
-import { ArrowDownToLine, ArrowLeft, CheckCircle2, FileUp, MessageSquareText, Send, ShieldCheck } from "lucide-react";
+import { ArrowDownToLine, ArrowLeft, CheckCircle2, FileUp, Send, ShieldCheck } from "lucide-react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import api from "../api/client";
 import PortalLayout from "../components/PortalLayout";
@@ -138,7 +138,7 @@ export default function ReviewerReviewPage() {
     }
   }
 
-  async function completeDecision(decision: "revision_requested" | "reviewer_recommended" | "reviewer_rejected", message?: string) {
+  async function completeDecision(decision: "approved" | "rejected", message?: string) {
     if (!assignmentId) return;
     setSaving(true);
     setError("");
@@ -159,7 +159,6 @@ export default function ReviewerReviewPage() {
 
   const canReview = data.assignment.status === "pending" || data.assignment.status === "under_review";
   const hasDraftComments = data.comments.some((item) => !item.is_submitted);
-  const hasSubmittedComments = data.comments.some((item) => item.is_submitted);
   const hasUnresolvedComments = data.comments.some((item) => item.is_submitted && item.status !== "resolved");
 
   return <PortalLayout role="reviewer">
@@ -196,14 +195,13 @@ export default function ReviewerReviewPage() {
           </div>
           {!canReview && <p className="mt-4 rounded-lg bg-slate-50 p-3 text-xs leading-5 text-slate-600">This review has been submitted. You can still read administrator replies, review history, and attached documents.</p>}
           {canReview && <div className="mt-5 flex flex-wrap gap-2">
-            <button onClick={() => void completeDecision("revision_requested", "Please revise the submitted curriculum.")} className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-3 py-2 text-sm font-semibold text-white hover:bg-amber-600" disabled={saving || !hasSubmittedComments || hasDraftComments}><MessageSquareText size={15} />Submit review — request changes</button>
-            <button onClick={() => void completeDecision("reviewer_recommended", "Recommended for final approval after review.")} className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3 py-2 text-sm font-semibold text-white hover:bg-emerald-700" disabled={saving || hasDraftComments || hasUnresolvedComments}><CheckCircle2 size={15} />Submit review — recommend approval</button>
+            <button onClick={() => void completeDecision("approved", "Approved for the university.")} className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3 py-2 text-sm font-semibold text-white hover:bg-emerald-700" disabled={saving || hasDraftComments || hasUnresolvedComments}><CheckCircle2 size={15} />Approve curriculum</button>
             <button onClick={() => {
               const reason = window.prompt("Enter the reason for rejecting this curriculum:");
-              if (reason?.trim()) void completeDecision("reviewer_rejected", reason.trim());
-            }} className="inline-flex items-center gap-2 rounded-lg border border-rose-200 px-3 py-2 text-sm font-semibold text-rose-700 hover:bg-rose-50" disabled={saving || hasDraftComments}>Submit review — reject</button>
+              if (reason?.trim()) void completeDecision("rejected", reason.trim());
+            }} className="inline-flex items-center gap-2 rounded-lg border border-rose-200 px-3 py-2 text-sm font-semibold text-rose-700 hover:bg-rose-50" disabled={saving || hasDraftComments}>Reject curriculum</button>
           </div>}
-          {canReview && <p className="mt-3 text-xs leading-5 text-slate-500">Save or submit all feedback first. Requesting changes requires at least one submitted comment. Approval recommendations require submitted comments to be resolved.</p>}
+          {canReview && <p className="mt-3 text-xs leading-5 text-slate-500">Save or submit all feedback first. Approval requires submitted comments to be resolved.</p>}
         </div>
 
         {canReview && <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-card">

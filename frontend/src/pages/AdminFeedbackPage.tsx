@@ -6,7 +6,7 @@ import api from "../api/client";
 import PortalLayout from "../components/PortalLayout";
 import type { CurriculumNotification, CurriculumVersion, ReviewComment, ReviewerReviewData, ReviewDocument, ReviewHistoryEntry } from "../types";
 
-type ReviewFilter = "" | "pending" | "under_review" | "revision_requested" | "reviewer_recommended" | "reviewer_rejected" | "approved" | "rejected";
+type ReviewFilter = "" | "pending" | "under_review" | "approved" | "rejected";
 type VersionComparison = { path: string; before: string; after: string };
 
 function messageFromError(error: unknown) {
@@ -70,19 +70,6 @@ export default function AdminFeedbackPage() {
     setError("");
     try {
       await api.patch(`/reviews/comments/${comment.id}/status`, { status });
-      await loadData(true);
-    } catch (reason) {
-      setError(messageFromError(reason));
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function recordFinalDecision(assignmentId: string, decision: "approved" | "rejected", reason?: string) {
-    setBusy(assignmentId);
-    setError("");
-    try {
-      await api.post(`/reviews/admin/assignments/${assignmentId}/final-decision`, { decision, reason: reason ?? null });
       await loadData(true);
     } catch (reason) {
       setError(messageFromError(reason));
@@ -234,11 +221,8 @@ export default function AdminFeedbackPage() {
           <option value="">All statuses</option>
           <option value="pending">Pending</option>
           <option value="under_review">Under review</option>
-          <option value="revision_requested">Revision requested</option>
-          <option value="reviewer_recommended">Reviewer recommended</option>
-          <option value="reviewer_rejected">Reviewer rejected</option>
-          <option value="approved">Final approved</option>
-          <option value="rejected">Final rejected</option>
+          <option value="approved">Approved</option>
+          <option value="rejected">Rejected</option>
         </select>
       </label>
     </section>
@@ -260,15 +244,10 @@ export default function AdminFeedbackPage() {
               </div>
               <p className="mt-1 text-xs text-slate-500">{assignment.university_name} · {assignment.programme_name} · Version {assignment.version_number}</p>
               <p className="mt-1 text-[11px] text-slate-400">Published {dateTime(assignment.published_at)}{assignment.deadline ? ` · Due ${assignment.deadline}` : ""} · {comments.length} submitted comments</p>
-              {assignment.status === "reviewer_recommended" && <p className="mt-1 text-[11px] font-semibold text-amber-700">Reviewer recommendation only — final approval is still required.</p>}
-              {assignment.status === "approved" && <p className="mt-1 text-[11px] font-semibold text-emerald-700">Final approval recorded by an administrator.</p>}
+              {assignment.status === "approved" && <p className="mt-1 text-[11px] font-semibold text-emerald-700">Approved by the reviewer.</p>}
+              {assignment.status === "rejected" && <p className="mt-1 text-[11px] font-semibold text-rose-700">Rejected by the reviewer.</p>}
             </div>
             <div className="flex flex-wrap gap-2">
-              {assignment.status === "reviewer_recommended" && <button onClick={() => void recordFinalDecision(assignment.id, "approved")} disabled={busy === assignment.id} className="rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50">Final approve</button>}
-              {["reviewer_recommended", "reviewer_rejected", "revision_requested"].includes(assignment.status) && <button onClick={() => {
-                const reason = window.prompt("Enter the reason for the final rejection:");
-                if (reason?.trim()) void recordFinalDecision(assignment.id, "rejected", reason.trim());
-              }} disabled={busy === assignment.id} className="rounded-lg border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50">Final reject</button>}
               <Link to={`/admin/curricula?curriculum_id=${assignment.curriculum_id}`} className="inline-flex items-center justify-center gap-2 rounded-lg bg-navy px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800"><ArrowUpRight size={14} />Edit / create revision</Link>
             </div>
           </div>

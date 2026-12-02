@@ -1,12 +1,14 @@
+import copy
 import logging
 import re
+import time
 import uuid
 import asyncio
 import json
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Response, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from pydantic import ValidationError
 from sqlalchemy import and_, cast, or_
 from sqlalchemy.engine import Engine
@@ -16,6 +18,8 @@ from starlette.responses import StreamingResponse
 
 from app.config import settings
 from app.curriculum_exports import (
+    CURRICULUM_TEMPLATE_STYLES,
+    extract_curriculum_template_style,
     render_ai_reply_docx,
     render_ai_reply_pdf,
     render_curriculum_docx,
@@ -24,9 +28,12 @@ from app.curriculum_exports import (
 from app.curriculum_generation import (
     build_credit_distribution,
     chat_with_ai,
+    generate_curriculum_edit_operations,
     generate_curriculum_with_gemini,
+    generate_curriculum_illustrations,
     stream_chat_with_ai,
     validate_curriculum,
+    validate_sample_document_structure,
 )
 from app.dependencies import DbSession, require_role
 from app.models import (
@@ -52,6 +59,8 @@ from app.schemas import (
     CurriculumChatExportRequest,
     AIChatSummary,
     CurriculumDraftContent,
+    CurriculumGenerationChangeRequest,
+    CurriculumGenerationPreview,
     CurriculumGenerationResponse,
     CurriculumGenerationProgress,
     GeneratedCurriculumContent,
@@ -395,12 +404,20 @@ def programme_query(db: DbSession, programme_id: uuid.UUID) -> Programme | None:
 def generation_response(job: CurriculumGenerationJob) -> CurriculumGenerationResponse:
     stored_curriculum = job.curriculum if isinstance(job.curriculum, dict) else {}
     progress_data = stored_curriculum.get("_progress")
+    partial_curriculum = stored_curriculum.get("_partial_curriculum")
     return CurriculumGenerationResponse(
         id=job.id,
         programme_id=job.programme_id,
         status=job.status,
         model=job.model,
         curriculum=job.curriculum if job.status == "completed" else None,
+        sample_structure=stored_curriculum.get("_sample_structure"),
+        warnings=stored_curriculum.get("_generation_warnings", []),
+        partial_curriculum=(
+            CurriculumGenerationPreview.model_validate(partial_curriculum)
+            if isinstance(partial_curriculum, dict)
+            else None
+        ),
         progress=CurriculumGenerationProgress.model_validate(progress_data) if progress_data else None,
         failure_reason=job.failure_reason,
         created_at=job.created_at,
@@ -414,6 +431,76 @@ def response_content(curriculum: GeneratedCurriculumContent) -> dict:
     return payload
 
 
+def apply_curriculum_edit_operations(
+    curriculum: dict,
+    operations: list[dict],
+    *,
+    allow_unavailable: bool = False,
+) -> dict:
+    allowed_roots = {
+        "programme_overview",
+        "programme_educational_objectives",
+        "programme_outcomes",
+        "programme_specific_outcomes",
+        "semesters",
+        "co_po_mapping",
+        "co_pso_mapping",
+        "document_sections",
+    }
+    updated = copy.deepcopy(curriculum)
+    for operation in operations:
+        path = operation["path"]
+        if not path.startswith("/") or re.search(r"~(?![01])", path):
+            raise ValueError("Gemini returned an invalid curriculum edit path.")
+        parts = [part.replace("~1", "/").replace("~0", "~") for part in path[1:].split("/")]
+        if not parts or parts[0] not in allowed_roots:
+            raise ValueError("Gemini attempted to edit a protected curriculum field.")
+        parent = updated
+        try:
+            for part in parts[:-1]:
+                if isinstance(parent, list):
+                    if not part.isdigit() or int(part) >= len(parent):
+                        raise IndexError
+                    parent = parent[int(part)]
+                elif isinstance(parent, dict) and part in parent:
+                    parent = parent[part]
+                else:
+                    raise KeyError
+
+            key = parts[-1]
+            action = operation["op"]
+            if isinstance(parent, list):
+                if key == "-" and action == "add":
+                    parent.append(operation["value"])
+                elif key.isdigit():
+                    index = int(key)
+                    if action == "add" and index <= len(parent):
+                        parent.insert(index, operation["value"])
+                    elif index < len(parent) and action == "replace":
+                        parent[index] = operation["value"]
+                    elif index < len(parent) and action == "remove":
+                        parent.pop(index)
+                    else:
+                        raise IndexError
+                else:
+                    raise ValueError("Gemini returned an invalid curriculum list index.")
+            elif isinstance(parent, dict):
+                if action == "add":
+                    parent[key] = operation["value"]
+                elif key not in parent:
+                    raise KeyError
+                elif action == "replace":
+                    parent[key] = operation["value"]
+                else:
+                    del parent[key]
+            else:
+                raise ValueError("Gemini returned an invalid curriculum edit target.")
+        except (IndexError, KeyError):
+            if not allow_unavailable:
+                raise ValueError("A requested curriculum edit points to content that does not exist.") from None
+    return updated
+
+
 def validate_course_library(
     curriculum: GeneratedCurriculumContent,
     course_library: list[dict],
@@ -425,11 +512,16 @@ def validate_course_library(
         for course in semester.courses
     ]
     generated_codes = [course.course_code.casefold() for _, course in generated_courses]
-    if len(generated_codes) != len(set(generated_codes)) or set(generated_codes) != set(expected_courses):
-        raise ValueError("Generated courses must exactly match the courses configured in Course Library.")
+    if len(generated_codes) != len(set(generated_codes)) or not set(expected_courses).issubset(generated_codes):
+        raise ValueError("Generated courses must include every Course Library course exactly once.")
 
+    library_semesters = {int(course["semester"]) for course in course_library}
     for semester_number, course in generated_courses:
-        source = expected_courses[course.course_code.casefold()]
+        source = expected_courses.get(course.course_code.casefold())
+        if source is None:
+            if semester_number in library_semesters or course.origin != "ai_generated":
+                raise ValueError("AI-generated courses may only fill empty semesters.")
+            continue
         if (
             course.course_code != source["course_code"]
             or semester_number != source["semester"]
@@ -445,63 +537,6 @@ def validate_course_library(
             )
 
 
-def validate_course_credit_rules(course_library: list[dict], credit_table: dict | None) -> None:
-    if not credit_table:
-        return
-    category_totals: dict[str, Decimal] = {}
-    semester_totals: dict[int, Decimal] = {}
-    semester_category_totals: dict[tuple[int, str], Decimal] = {}
-    total_credits = Decimal("0")
-    for course in course_library:
-        credits = Decimal(str(course["credits"]))
-        category = course["category"].casefold()
-        semester = int(course["semester"])
-        total_credits += credits
-        category_totals[category] = category_totals.get(category, Decimal("0")) + credits
-        semester_totals[semester] = semester_totals.get(semester, Decimal("0")) + credits
-        key = (semester, category)
-        semester_category_totals[key] = semester_category_totals.get(key, Decimal("0")) + credits
-
-    violations: list[str] = []
-    checked_category_minimums: set[str] = set()
-    for row in credit_table.get("rows", []):
-        scope_type = row.get("scope_type")
-        category = row.get("category")
-        semester = row.get("semester")
-        minimum = Decimal(str(row["minimum"])) if row.get("minimum") is not None else None
-        maximum = Decimal(str(row["maximum"])) if row.get("maximum") is not None else None
-        target = Decimal("0")
-        label = "programme total"
-        if scope_type == "category" and category:
-            category_key = category.casefold()
-            label = f"{category} credits"
-            target = category_totals.get(category_key, Decimal("0"))
-            if minimum is not None and category_key not in checked_category_minimums:
-                checked_category_minimums.add(category_key)
-                if target < minimum:
-                    violations.append(f"{label} are below the minimum of {minimum}.")
-            if semester is not None and maximum is not None:
-                semester_target = semester_category_totals.get((int(semester), category_key), Decimal("0"))
-                if semester_target > maximum:
-                    violations.append(
-                        f"{category} credits in semester {semester} exceed the maximum of {maximum}."
-                    )
-                continue
-        elif scope_type == "semester" and semester is not None:
-            target = semester_totals.get(int(semester), Decimal("0"))
-            label = f"semester {semester} credits"
-        elif scope_type == "total":
-            target = total_credits
-        else:
-            continue
-        if minimum is not None and scope_type != "category" and target < minimum:
-            violations.append(f"{label} are below the minimum of {minimum}.")
-        if maximum is not None and target > maximum:
-            violations.append(f"{label} exceed the maximum of {maximum}.")
-    if violations:
-        raise ValueError("Course Library credits do not satisfy the configured credit rules: " + " ".join(violations))
-
-
 def _run_generation_job(job_id: uuid.UUID, database_bind: Engine) -> None:
     session_factory = sessionmaker(bind=database_bind, autoflush=False, expire_on_commit=False)
     with session_factory() as db:
@@ -515,18 +550,39 @@ def _run_generation_job(job_id: uuid.UUID, database_bind: Engine) -> None:
             job.failure_reason = "The saved generation request is incomplete. Start a new curriculum generation."
             db.commit()
             return
+        sample_structure: dict | None = None
+        illustrations: list[dict] = []
+        generation_warnings: list[str] = []
 
         def save_progress(event: dict) -> None:
+            nonlocal sample_structure
+            db.refresh(job)
+            latest_curriculum = job.curriculum if isinstance(job.curriculum, dict) else {}
+            pending_edits = latest_curriculum.get("_pending_edits", [])
+            sample_structure = event.get("sample_structure")
+            template_style = generation_state.get("sample_template_style")
+            if isinstance(sample_structure, dict) and template_style:
+                sample_structure = {**sample_structure, "template_style": template_style}
+            partial_curriculum = event["partial_curriculum"]
+            for operations in pending_edits:
+                partial_curriculum = apply_curriculum_edit_operations(
+                    partial_curriculum,
+                    operations,
+                    allow_unavailable=True,
+                )
             job.curriculum = {
                 "_generation_state": generation_state,
+                "_sample_structure": sample_structure,
+                "_pending_edits": pending_edits,
                 "_progress": {
                     "stage": event["stage"],
                     "completed_semesters": event["completed_semesters"],
                     "total_semesters": event["total_semesters"],
                     "current_semester": event["current_semester"],
                     "message": event["message"],
+                    "streamed_text": event.get("streamed_text"),
                 },
-                "_partial_curriculum": event["partial_curriculum"],
+                "_partial_curriculum": partial_curriculum,
             }
             db.commit()
 
@@ -538,16 +594,107 @@ def _run_generation_job(job_id: uuid.UUID, database_bind: Engine) -> None:
                     course_library=generation_state["course_library"],
                     credit_table=generation_state["credit_table"],
                     sample_curriculum=generation_state["sample_curriculum"],
+                    generation_preferences=generation_state.get("generation_preferences"),
                     on_progress=save_progress,
                 )
             )
+            db.refresh(job)
+            stored_curriculum = job.curriculum if isinstance(job.curriculum, dict) else {}
+            pending_edits = stored_curriculum.get("_pending_edits", [])
+            if pending_edits:
+                edited_content = generated.model_dump(mode="json")
+                for operations in pending_edits:
+                    edited_content = apply_curriculum_edit_operations(
+                        edited_content,
+                        operations,
+                    )
+                generated = GeneratedCurriculumContent.model_validate(edited_content)
             programme = db.get(Programme, job.programme_id)
             if programme is None:
                 raise ValueError("The programme was deleted before generation completed.")
             validate_curriculum(generated, semester_count=programme.semester_count)
+            sample_structure = job.curriculum.get("_sample_structure")
+            validate_sample_document_structure(
+                generated,
+                sample_structure if isinstance(sample_structure, dict) else None,
+            )
             validate_course_library(generated, generation_state["course_library"])
-            validate_course_credit_rules(generation_state["course_library"], generation_state["credit_table"])
             final_content = CurriculumDraftContent.model_validate(response_content(generated))
+            db.refresh(job)
+            job.curriculum = {
+                "_generation_state": generation_state,
+                "_sample_structure": sample_structure,
+                "_pending_edits": [],
+                "_progress": {
+                    "stage": "generating_illustrations",
+                    "completed_semesters": programme.semester_count,
+                    "total_semesters": programme.semester_count,
+                    "current_semester": None,
+                    "message": "The curriculum is validated; preparing optional illustrations.",
+                },
+                "_partial_curriculum": final_content.model_dump(mode="json"),
+            }
+            db.commit()
+
+            def save_illustration_progress(completed_images: int, total_images: int) -> None:
+                db.refresh(job)
+                latest_curriculum = job.curriculum if isinstance(job.curriculum, dict) else {}
+                pending_edits = latest_curriculum.get("_pending_edits", [])
+                partial_curriculum = final_content.model_dump(mode="json")
+                for operations in pending_edits:
+                    partial_curriculum = apply_curriculum_edit_operations(
+                        partial_curriculum,
+                        operations,
+                        allow_unavailable=True,
+                    )
+                job.curriculum = {
+                    "_generation_state": generation_state,
+                    "_sample_structure": sample_structure,
+                    "_pending_edits": pending_edits,
+                    "_progress": {
+                        "stage": "generating_illustrations",
+                        "completed_semesters": programme.semester_count,
+                        "total_semesters": programme.semester_count,
+                        "current_semester": None,
+                        "message": f"Creating curriculum illustrations ({completed_images}/{total_images}).",
+                    },
+                    "_partial_curriculum": partial_curriculum,
+                }
+                db.commit()
+
+            try:
+                illustrations = asyncio.run(
+                    generate_curriculum_illustrations(
+                        model=settings.gemini_image_model,
+                        programme=generation_state["programme"],
+                        content=final_content.model_dump(mode="json"),
+                        on_progress=save_illustration_progress,
+                    )
+                )
+            except HTTPException as exc:
+                generation_warnings.append(
+                    "Curriculum content was generated and validated, but optional illustrations could not be "
+                    f"created: {exc.detail}"
+                )
+            db.refresh(job)
+            latest_curriculum = job.curriculum if isinstance(job.curriculum, dict) else {}
+            for operations in latest_curriculum.get("_pending_edits", []):
+                edited_content = apply_curriculum_edit_operations(
+                    final_content.model_dump(mode="json"),
+                    operations,
+                    allow_unavailable=True,
+                )
+                final_content = CurriculumDraftContent.model_validate(edited_content)
+            final_generated = GeneratedCurriculumContent.model_validate(
+                {
+                    key: value
+                    for key, value in final_content.model_dump(mode="json").items()
+                    if key != "credit_distribution"
+                }
+            )
+            validate_curriculum(final_generated, semester_count=programme.semester_count)
+            validate_course_library(final_generated, generation_state["course_library"])
+            validate_sample_document_structure(final_generated, sample_structure)
         except HTTPException as exc:
             job.status = "failed"
             job.failure_reason = str(exc.detail)
@@ -561,6 +708,12 @@ def _run_generation_job(job_id: uuid.UUID, database_bind: Engine) -> None:
         else:
             job.status = "completed"
             job.curriculum = final_content.model_dump(mode="json")
+            if sample_structure:
+                job.curriculum["_sample_structure"] = sample_structure
+            job.curriculum["_generated_illustrations"] = illustrations
+            job.curriculum["_template_style"] = generation_state["template_style"]
+            if generation_warnings:
+                job.curriculum["_generation_warnings"] = generation_warnings
             job.failure_reason = None
             job.regulatory_references = []
             job.validation_status = "not_run"
@@ -579,6 +732,11 @@ async def generate_programme_curriculum(
     admin: AdminUser,
     background_tasks: BackgroundTasks,
     sample_curriculum: UploadFile | None = File(default=None),
+    source_preference: Literal["library_only", "library_with_ai", "ai_only"] = Form(
+        default="library_with_ai"
+    ),
+    generation_preferences: str = Form(default="", max_length=2000),
+    template_id: Literal["classic", "modern", "minimal"] = Form(default="classic"),
 ) -> CurriculumGenerationResponse:
     if not settings.gemini_api_key:
         raise HTTPException(
@@ -591,6 +749,7 @@ async def generate_programme_curriculum(
     if programme.status != "active":
         raise HTTPException(status_code=409, detail="Activate this programme before generating a curriculum.")
     sample_curriculum_text = None
+    sample_template_style = None
     if sample_curriculum is not None:
         if not sample_curriculum.filename or sample_curriculum.filename.rsplit(".", 1)[-1].lower() != "pdf":
             raise HTTPException(status_code=415, detail="The sample curriculum must be a PDF file.")
@@ -601,6 +760,7 @@ async def generate_programme_curriculum(
             raise HTTPException(status_code=415, detail="The uploaded sample is not a valid PDF.")
         try:
             pages = extract_pdf_pages(sample_pdf)
+            sample_template_style = extract_curriculum_template_style(sample_pdf)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         sample_curriculum_text = "\n\n".join(
@@ -625,11 +785,27 @@ async def generate_programme_curriculum(
         for course in programme_courses(db, programme)
         if course.status in {"active", "draft"}
     ]
-    if not library_papers:
+    if source_preference != "ai_only" and not library_papers:
         raise HTTPException(
             status_code=409,
-            detail="Add courses to this programme in Course Library before generating its curriculum.",
+            detail=(
+                "Add courses to this programme in Course Library or choose AI-generated courses only."
+            ),
         )
+    if source_preference == "library_only":
+        missing_semesters = sorted(
+            set(range(1, programme.semester_count + 1))
+            - {course.semester for course in library_papers}
+        )
+        if missing_semesters:
+            missing = ", ".join(str(semester) for semester in missing_semesters)
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Course Library only mode requires at least one saved course in every semester. "
+                    f"Missing semesters: {missing}. Choose Course Library + AI for gaps or add the missing courses."
+                ),
+            )
 
     programme_input = {
         "university": programme.university.name,
@@ -642,7 +818,7 @@ async def generate_programme_curriculum(
         "academic_year": programme.academic_year,
         "qualification_level": programme.qualification_level,
     }
-    course_library = [
+    course_library = [] if source_preference == "ai_only" else [
         {
             "course_code": course.course_code,
             "title": course.name,
@@ -665,17 +841,18 @@ async def generate_programme_curriculum(
         if credit_table_response is not None
         else None
     )
-    try:
-        validate_course_credit_rules(course_library, credit_table)
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
     generation_state = {
         "programme": programme_input,
         "course_library": course_library,
         "credit_table": credit_table,
         "sample_curriculum": sample_curriculum_text,
+        "generation_preferences": generation_preferences.strip() or None,
+        "template_id": template_id,
+        "template_style": CURRICULUM_TEMPLATE_STYLES[template_id],
     }
+    if sample_template_style:
+        generation_state["sample_template_style"] = sample_template_style
+        generation_state["template_style"] = sample_template_style
     job = CurriculumGenerationJob(
         programme_id=programme.id,
         created_by=admin.id,
@@ -736,6 +913,139 @@ def get_generation(
     return generation_response(job)
 
 
+@router.post("/{job_id}/changes", response_model=CurriculumGenerationResponse)
+async def change_generated_curriculum(
+    job_id: uuid.UUID,
+    payload: CurriculumGenerationChangeRequest,
+    db: DbSession,
+    _admin: AdminUser,
+) -> CurriculumGenerationResponse:
+    job = db.get(CurriculumGenerationJob, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Curriculum generation job not found")
+    if job.status not in {"generating", "completed"} or not isinstance(job.curriculum, dict):
+        raise HTTPException(status_code=409, detail="This curriculum cannot be changed in its current state.")
+
+    if job.status == "generating":
+        current_content = job.curriculum.get("_partial_curriculum")
+        if not isinstance(current_content, dict):
+            raise HTTPException(
+                status_code=409,
+                detail="The first curriculum section is not ready yet. Try your change again in a moment.",
+            )
+    else:
+        current_content = {
+            key: value
+            for key, value in job.curriculum.items()
+            if not key.startswith("_") and key != "credit_distribution"
+        }
+
+    programme_context = programme_chat_context(db, job.programme_id)
+    if programme_context is None:
+        raise HTTPException(status_code=404, detail="Programme not found")
+    operations = await generate_curriculum_edit_operations(
+        model=job.model,
+        instruction=payload.instruction,
+        curriculum=current_content,
+        programme_context=programme_context,
+    )
+    if not operations:
+        raise HTTPException(
+            status_code=422,
+            detail="Gemini could not identify a safe change to make. No changes were saved.",
+        )
+
+    operation_data = [operation.model_dump(mode="json") for operation in operations]
+    try:
+        edited_content = apply_curriculum_edit_operations(
+            current_content,
+            operation_data,
+            allow_unavailable=job.status == "generating",
+        )
+        if job.status == "completed":
+            generated = GeneratedCurriculumContent.model_validate(edited_content)
+            programme = programme_query(db, job.programme_id)
+            if programme is None:
+                raise HTTPException(status_code=404, detail="Programme not found")
+            validate_curriculum(generated, semester_count=programme.semester_count)
+            updated_content = CurriculumDraftContent.model_validate(response_content(generated))
+            preserved_metadata = {
+                key: value
+                for key, value in job.curriculum.items()
+                if key.startswith("_") and key != "_pending_edits"
+            }
+            job.curriculum = {**updated_content.model_dump(mode="json"), **preserved_metadata}
+            job.regulatory_references = []
+            job.validation_status = "not_run"
+            job.validation_checks = []
+        else:
+            pending_edits = job.curriculum.get("_pending_edits", [])
+            job.curriculum = {
+                **job.curriculum,
+                "_partial_curriculum": edited_content,
+                "_pending_edits": pending_edits + [operation_data],
+            }
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=422, detail=f"Curriculum change was not saved: {exc}") from exc
+
+    db.commit()
+    db.refresh(job)
+    return generation_response(job)
+
+
+@router.get("/{job_id}/stream")
+async def stream_generation_updates(
+    job_id: uuid.UUID,
+    request: Request,
+    db: DbSession,
+    _admin: AdminUser,
+) -> StreamingResponse:
+    if db.get(CurriculumGenerationJob, job_id) is None:
+        raise HTTPException(status_code=404, detail="Curriculum generation job not found")
+
+    session_factory = sessionmaker(bind=db.get_bind(), autoflush=False, expire_on_commit=False)
+
+    def load_snapshot() -> CurriculumGenerationResponse | None:
+        with session_factory() as session:
+            job = session.get(CurriculumGenerationJob, job_id)
+            return generation_response(job) if job is not None else None
+
+    async def stream_events():
+        last_payload = None
+        last_heartbeat = time.monotonic()
+        while not await request.is_disconnected():
+            snapshot = await asyncio.to_thread(load_snapshot)
+            if snapshot is None:
+                event = {"type": "error", "detail": "Curriculum generation job not found."}
+                yield f"data: {json.dumps(event, separators=(',', ':'))}\n\n"
+                return
+
+            event = {
+                "type": "snapshot",
+                "generation": snapshot.model_dump(mode="json"),
+            }
+            payload = json.dumps(event, separators=(",", ":"))
+            if payload != last_payload:
+                yield f"data: {payload}\n\n"
+                last_payload = payload
+            elif time.monotonic() - last_heartbeat >= 15:
+                yield ": keep-alive\n\n"
+                last_heartbeat = time.monotonic()
+
+            if snapshot.status != "generating":
+                return
+            await asyncio.sleep(0.75)
+
+    return StreamingResponse(
+        stream_events(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.get("/{job_id}/export")
 def export_generated_curriculum(
     job_id: uuid.UUID,
@@ -751,6 +1061,7 @@ def export_generated_curriculum(
     programme = programme_query(db, job.programme_id)
     if programme is None:
         raise HTTPException(status_code=404, detail="Programme not found")
+    sample_structure = job.curriculum.get("_sample_structure")
     details = {
         "title": f"{programme.name} Curriculum",
         "university": programme.university.name,
@@ -758,6 +1069,10 @@ def export_generated_curriculum(
         "academic_year": programme.academic_year,
         "version_number": 1,
         "content": job.curriculum,
+        "sample_structure": sample_structure,
+        "template_style": job.curriculum.get("_template_style") or (
+            sample_structure.get("template_style") if isinstance(sample_structure, dict) else None
+        ),
     }
     if file_format == "docx":
         content = render_curriculum_docx(**details)
@@ -794,7 +1109,12 @@ def update_generation(
         final_content = CurriculumDraftContent.model_validate(response_content(generated))
     except (ValueError, ValidationError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    job.curriculum = final_content.model_dump(mode="json")
+    updated_curriculum = final_content.model_dump(mode="json")
+    if isinstance(job.curriculum, dict):
+        for metadata_key in ("_sample_structure", "_generated_illustrations", "_template_style"):
+            if job.curriculum.get(metadata_key):
+                updated_curriculum[metadata_key] = job.curriculum[metadata_key]
+    job.curriculum = updated_curriculum
     job.regulatory_references = []
     job.validation_status = "not_run"
     job.validation_checks = []

@@ -1,17 +1,22 @@
+import base64
 import csv
 import io
+import json
 import re
 import uuid
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import ValidationError
 from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
+from app.config import settings
 from app.dependencies import DbSession, require_role
+from app.curriculum_generation import extract_docx_text, parse_course_library_details
 from app.models import Course, Programme, User, UserRole
 from app.routers.credit_table import get_credit_table, get_programme_credit_table
 from app.schemas import (
@@ -20,6 +25,7 @@ from app.schemas import (
     CourseCreate,
     CourseCreditDefaultResponse,
     CourseCreditSummary,
+    CourseDetailsImportDraft,
     CourseImportResponse,
     CourseLibraryDetail,
     CourseLibraryPaperResponse,
@@ -28,11 +34,14 @@ from app.schemas import (
     CourseResponse,
     CourseUpdate,
 )
+from app.regulatory import extract_pdf_pages
 
 router = APIRouter(prefix="/api/courses", tags=["courses"])
 AdminUser = Annotated[User, Depends(require_role(UserRole.ADMIN))]
 CSV_MAX_BYTES = 5 * 1024 * 1024
 CSV_MAX_ROWS = 2000
+COURSE_DETAILS_MAX_BYTES = 10 * 1024 * 1024
+COURSE_DETAILS_MAX_CHARS = 30_000
 
 
 def course_response(course: Course) -> CourseResponse:
@@ -346,6 +355,69 @@ def get_course_credit_default(
             else "No fixed paper credit is configured in the Credit Table; enter the approved value."
         ),
     )
+
+
+def _try_parse_course_details_json(source_text: str) -> CourseDetailsImportDraft | None:
+    candidate = source_text.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", candidate, re.IGNORECASE | re.DOTALL)
+    if fenced:
+        candidate = fenced.group(1)
+    try:
+        value = json.loads(candidate)
+        if isinstance(value, list):
+            value = {"papers": value}
+        if not isinstance(value, dict):
+            return None
+        draft = CourseDetailsImportDraft.model_validate(value)
+    except (json.JSONDecodeError, ValidationError):
+        return None
+    return draft if any(item not in (None, "", []) for item in draft.model_dump().values()) else None
+
+
+@router.post("/library/parse-details", response_model=CourseDetailsImportDraft)
+async def parse_course_details(
+    _admin: AdminUser,
+    pasted_text: str | None = Form(default=None),
+    file: UploadFile | None = File(default=None),
+) -> CourseDetailsImportDraft:
+    has_pasted_text = bool(pasted_text and pasted_text.strip())
+    if (file is None and not has_pasted_text) or (file is not None and has_pasted_text):
+        raise HTTPException(status_code=422, detail="Provide either pasted course details or one course file.")
+
+    source_name = ""
+    if file is not None:
+        source_name = file.filename or ""
+        suffix = Path(source_name).suffix.casefold()
+        if suffix not in {".pdf", ".docx", ".txt", ".json"}:
+            raise HTTPException(status_code=415, detail="Upload a PDF, DOCX, TXT, or JSON course-details file.")
+        content = await file.read(COURSE_DETAILS_MAX_BYTES + 1)
+        await file.close()
+        if len(content) > COURSE_DETAILS_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="Course-details files are limited to 10 MB.")
+        if suffix == ".pdf":
+            try:
+                source_text = "\n".join(extract_pdf_pages(content)).strip()
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        elif suffix == ".docx":
+            source_text = extract_docx_text(base64.b64encode(content).decode("ascii"))
+        else:
+            try:
+                source_text = content.decode("utf-8-sig").strip()
+            except UnicodeDecodeError as exc:
+                raise HTTPException(status_code=422, detail="Course-details files must be encoded as UTF-8.") from exc
+    else:
+        source_text = pasted_text.strip()
+
+    if not source_text:
+        raise HTTPException(status_code=422, detail="No readable course details were found.")
+    if len(source_text) > COURSE_DETAILS_MAX_CHARS:
+        raise HTTPException(status_code=413, detail="Course details are limited to 30,000 characters.")
+
+    structured_draft = _try_parse_course_details_json(source_text)
+    if structured_draft is not None:
+        return structured_draft
+    return await parse_course_library_details(model=settings.gemini_model, source_text=source_text)
 
 
 @router.get("/library", response_model=list[CourseCatalogueRow])
