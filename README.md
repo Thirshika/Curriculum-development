@@ -63,7 +63,7 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`. Vite proxies `/api` requests to the local FastAPI server when `VITE_API_URL` is unset. For Vercel, set `VITE_API_URL` to the Render backend origin (for example, `https://curriculum-development.onrender.com`); the shared Axios client adds `/api` and uses it for all requests, including refresh. The refresh credential is an HttpOnly cookie and the access token stays in memory. In production, set `COOKIE_SECURE=true`; this also enables `SameSite=None` so the refresh cookie works across Vercel and Render. Set `FRONTEND_ORIGIN` on Render to the exact Vercel origin. Multiple allowed origins can be comma-separated.
+Open `http://localhost:5173`. Vite proxies `/api` requests to the local FastAPI server when `VITE_API_URL` is unset. For Vercel, set `VITE_API_URL` to the Render backend origin (for example, `https://curriculum-development.onrender.com`); the shared Axios client adds `/api` and uses it for all requests, including refresh. The refresh credential is an HttpOnly cookie and the access token stays in memory. In production, set `COOKIE_SECURE=true`; this also enables `SameSite=None` so the refresh cookie works across Vercel and Render. Set `FRONTEND_ORIGINS` on Render to the exact Vercel origin or comma-separated exact origins (for example, production and preview domains). The existing `FRONTEND_ORIGIN` setting remains supported as a single-origin fallback.
 
 ## Implemented APIs
 

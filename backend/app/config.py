@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     secret_key: str = "development-only-change-this-secret"
     database_url: str = "sqlite:///./curriculum.db"
     frontend_origin: str = "http://localhost:5173"
+    frontend_origins: str | None = None
     access_token_minutes: int = 15
     refresh_token_days: int = 7
     cookie_secure: bool = False
