@@ -68,15 +68,21 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
 configured_frontend_origins = settings.frontend_origins or settings.frontend_origin
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
+frontend_origins = {
+    "https://curriculum-development.vercel.app",
+    "http://localhost:5173",
+    "http://localhost:3000",
+    *(
         origin.strip().rstrip("/")
         for origin in configured_frontend_origins.split(",")
         if origin.strip()
-    ],
+    ),
+}
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=sorted(frontend_origins),
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_methods=["*"],
     allow_headers=["*"],
 )
 app.include_router(auth.router)
