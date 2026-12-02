@@ -32,6 +32,7 @@ from app.security import (
 router = APIRouter(prefix="/api/auth", tags=["authentication"])
 DbSession = Annotated[Session, Depends(get_db)]
 REFRESH_COOKIE = "curriculum_refresh"
+REFRESH_COOKIE_SAMESITE = "none" if settings.cookie_secure else "lax"
 
 
 def set_refresh_cookie(response: Response, token: str) -> None:
@@ -41,7 +42,7 @@ def set_refresh_cookie(response: Response, token: str) -> None:
         max_age=settings.refresh_token_days * 24 * 60 * 60,
         httponly=True,
         secure=settings.cookie_secure,
-        samesite="lax",
+        samesite=REFRESH_COOKIE_SAMESITE,
         path="/api/auth",
     )
 
@@ -211,13 +212,13 @@ def refresh(request: Request, response: Response, db: DbSession) -> TokenRespons
         if session is not None:
             db.delete(session)
             db.commit()
-        response.delete_cookie(REFRESH_COOKIE, path="/api/auth", samesite="lax")
+        response.delete_cookie(REFRESH_COOKIE, path="/api/auth", samesite=REFRESH_COOKIE_SAMESITE)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh session expired")
     user = db.query(User).options(joinedload(User.university)).filter(User.id == session.user_id).first()
     if user is None or not user.is_active:
         db.delete(session)
         db.commit()
-        response.delete_cookie(REFRESH_COOKIE, path="/api/auth", samesite="lax")
+        response.delete_cookie(REFRESH_COOKIE, path="/api/auth", samesite=REFRESH_COOKIE_SAMESITE)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account is unavailable")
     db.delete(session)
     refresh_token = issue_refresh_session(db, user)
@@ -236,7 +237,7 @@ def logout(request: Request, response: Response, db: DbSession) -> Response:
         if session:
             db.delete(session)
             db.commit()
-    response.delete_cookie(REFRESH_COOKIE, path="/api/auth", samesite="lax")
+    response.delete_cookie(REFRESH_COOKIE, path="/api/auth", samesite=REFRESH_COOKIE_SAMESITE)
     response.status_code = status.HTTP_204_NO_CONTENT
     return response
 

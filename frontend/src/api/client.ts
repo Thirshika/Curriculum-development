@@ -1,8 +1,13 @@
 import axios, { AxiosError, InternalAxiosRequestConfig } from "axios";
 import type { TokenResponse } from "../types";
 
+const configuredApiUrl = import.meta.env.VITE_API_URL?.trim().replace(/\/+$/, "");
+const apiBaseUrl = configuredApiUrl
+  ? `${configuredApiUrl.replace(/\/api$/i, "")}/api`
+  : "/api";
+
 const api = axios.create({
-  baseURL: "/api",
+  baseURL: apiBaseUrl,
   withCredentials: true,
   headers: { "Content-Type": "application/json" },
 });
@@ -15,8 +20,8 @@ export function setAccessToken(token: string | null) {
 }
 
 export function refreshSession() {
-  refreshInFlight ??= axios
-    .post<TokenResponse>("/api/auth/refresh", null, { withCredentials: true })
+  refreshInFlight ??= api
+    .post<TokenResponse>("/auth/refresh", null)
     .then(({ data }) => {
       setAccessToken(data.access_token);
       return data;
